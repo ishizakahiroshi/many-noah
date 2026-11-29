@@ -1,0 +1,141 @@
+import concurrent.futures
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from cryptography.exceptions import InvalidTag
+from noah import recovery as r
+from noah import worker as w
+
+
+PATCH = "diff --git a/readme b/readme\n--- a/readme\n+++ b/readme\n@@ -1 +1 @@\n-hello\n+restored\n"
+BASE = "1" * 40
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.spool = self.root / "spool"
+        self.vault = self.root / "vault"
+        self.key = os.urandom(32)
+        self.raw = r.packet("worker-a", "build", BASE, PATCH)
+        self.item = r.hash_bytes(self.raw)
+
+    def test_resend_restart_ack_and_cross_worker_rejection(self):
+        item = r.queue(self.spool, "worker-a", "build", BASE, PATCH)
+        self.assertEqual(item, self.item)
+        inbox = self.root / "staged"
+        # PC offline: sender can restart with the same bounded queue.
+        for _ in range(2):
+            r.publish_file(inbox, r.pending(self.spool, "worker-a", item))
+        with self.assertRaises(ValueError):
+            r.receive(self.vault, self.key, "worker-b", inbox.read_bytes())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            ids = list(pool.map(lambda _: r.receive(self.vault, self.key, "worker-a", inbox.read_bytes()), range(3)))
+        self.assertEqual(ids, [item] * 3)
+        for _ in range(2):
+            r.acknowledge(self.spool, self.vault, self.key, "worker-a", item)
+        with self.assertRaises(ValueError):
+            r.pending(self.spool, "worker-a", item)
+        sealed = r.generation(self.vault, "worker-a", item)
+        for worker, key, data in [("worker-b", self.key, sealed), ("worker-a", os.urandom(32), sealed),
+                                  ("worker-a", self.key, sealed[:-1] + bytes([sealed[-1] ^ 1]))]:
+            with self.assertRaises(InvalidTag):
+                r.decrypt(key, worker, item, data)
+        self.assertEqual(r.decrypt(self.key, "worker-a", item, sealed), self.raw)
+        self.assertNotIn(b"+restored", self.vault.read_bytes())
+
+    def test_key_mismatch_leaves_queue_and_old_generation_intact(self):
+        r.receive(self.vault, self.key, "worker-a", self.raw)
+        second = r.packet("worker-a", "second", BASE, PATCH)
+        with self.assertRaises(InvalidTag):
+            r.receive(self.vault, os.urandom(32), "worker-a", second)
+        with self.assertRaises(ValueError):
+            r.generation(self.vault, "worker-a", r.hash_bytes(second))
+
+    def test_bounded_bad_or_secret_input_stays_in_staging(self):
+        with self.assertRaises(ValueError):
+            r.receive(self.vault, self.key, "worker-a", b"x" * (r.MAX_PACKET + 1))
+        bad = r.packet("worker-a", "build", BASE, "diff --git a/a b/b\n")
+        with self.assertRaises(ValueError):
+            r.receive(self.vault, self.key, "worker-a", bad)
+        with mock.patch.object(r.shutil, "which", return_value=None), self.assertRaises(ValueError):
+            r.receive(self.vault, self.key, "worker-a", self.raw)
+        private = "gh" + "p_" + r.hash_bytes(b"synthetic scanner regression")[:36]
+        with self.assertRaisesRegex(ValueError, "scanner"):
+            r.scan(PATCH.replace("+restored", "+" + private))
+        self.assertFalse(self.vault.exists())
+
+    def test_spool_and_vault_capacity_preserve_prior_items(self):
+        with mock.patch.object(r, "MAX_SPOOL", 1), mock.patch.object(r, "MAX_GENERATIONS", 1):
+            r.queue(self.spool, "worker-a", "build", BASE, PATCH)
+            r.receive(self.vault, self.key, "worker-a", self.raw)
+            with self.assertRaises(ValueError):
+                r.queue(self.spool, "worker-a", "second", BASE, PATCH)
+            with self.assertRaises(ValueError):
+                r.receive(self.vault, self.key, "worker-a", r.packet("worker-a", "second", BASE, PATCH))
+            self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+            self.assertEqual(r.decrypt(self.key, "worker-a", self.item,
+                                      r.generation(self.vault, "worker-a", self.item)), self.raw)
+
+    def test_sized_regular_files_and_atomic_output(self):
+        dest = self.root / "export"
+        r.publish_file(dest, b"first")
+        with self.assertRaises(ValueError):
+            r.publish_file(dest, b"later")
+        with self.assertRaises(ValueError):
+            r.bounded_read(dest, 4)
+        self.assertEqual(r.bounded_read(dest, 5), b"first")
+
+    def test_damage_is_detected_before_ack(self):
+        r.queue(self.spool, "worker-a", "build", BASE, PATCH)
+        r.receive(self.vault, self.key, "worker-a", self.raw)
+        with closing(sqlite3.connect(self.vault)) as db, db:
+            db.execute("UPDATE generations SET data=zeroblob(length(data))")
+        with self.assertRaises(InvalidTag):
+            r.acknowledge(self.spool, self.vault, self.key, "worker-a", self.item)
+        self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+
+
+class WorkerTests(unittest.TestCase):
+    def test_selected_install_repeat_update_remove_and_bad_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "managed"
+            content = b"inert test artifact"
+            wanted = r.hash_bytes(content)
+            config = {"version": 1, "arch": "amd64", "modules": {"codex": {"version": "1.0", "sha256": wanted}}}
+            cache = root / wanted
+            cache.write_bytes(content)
+            self.assertEqual(w.reconcile(config, root, dest, apply=True)["codex"], "install")
+            self.assertEqual(w.reconcile(config, root, dest, apply=True)["codex"], "ready")
+            self.assertEqual([p.name for p in dest.iterdir()], ["codex"])
+            new = r.hash_bytes(b"replacement")
+            config["modules"]["codex"] = {"version": "2.0", "sha256": new}
+            (root / new).write_bytes(b"wrong")
+            with self.assertRaises(ValueError):
+                w.reconcile(config, root, dest, apply=True)
+            self.assertEqual((dest / "codex").read_bytes(), content)
+            (root / new).write_bytes(b"replacement")
+            w.reconcile(config, root, dest, apply=True)
+            self.assertEqual((dest / "codex").read_bytes(), b"replacement")
+            config["modules"].clear()
+            self.assertEqual(w.reconcile(config, root, dest, apply=True)["codex"], "remove")
+            self.assertEqual(list(dest.iterdir()), [])
+            rendered = json.loads(w.cloud_init(config).split("\n", 1)[1])
+            self.assertEqual(rendered["runcmd"], [["/usr/bin/python3", "/opt/many-noah/worker.py"]])
+
+    def test_unknown_modules_or_versions_refused(self):
+        for cfg in [{"version": True, "arch": "amd64", "modules": {}},
+                    {"version": 1, "arch": "amd64", "modules": {"other": {}}},
+                    {"version": 1, "arch": "amd64", "modules": {"codex": {"version": "latest", "sha256": "0"*64}}}]:
+            with self.assertRaises(ValueError):
+                w.parse_config(cfg)

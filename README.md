@@ -1,0 +1,16 @@
+# Many Noah
+
+Many Noah preserves a worker definition and a reviewable Git checkpoint so an operator can rebuild the work on another machine. This local prototype separates the worker, the receiving PC and the recovery key. The offline adapters model a single approved operation and an existing Iris assignment.
+
+Run from a checkout with Python 3.11+, Git, gitleaks and the Python dependencies in `pyproject.toml`.
+
+```sh
+python -m noah --help
+python -m noah render examples/worker.json
+python -m unittest discover -s tests
+python scripts/recovery_drill.py
+```
+
+The drill creates disposable workspaces, saves an unfinished text change, takes the source worker and primary vault out of use, and restores from an independent encrypted generation. Its JSON gives the age of the checkpoint at simulated loss and the elapsed time to a verified replacement checkout.
+
+For provisioning, put the selected official Linux executable in the administrator-owned cache under its SHA-256 digest. Pin the version, architecture and digest in the worker definition. Render cloud-init for Ubuntu 24.04. The example selects no modules. The [operations guide](docs/operations.md) covers install, retry, export, restore and withdrawal. The [adapter contract](docs/integration.md) covers authorization, revocation and board progress.

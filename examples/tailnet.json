@@ -1,0 +1,15 @@
+{
+  "tagOwners": {
+    "tag:worker-a": ["autogroup:admin"],
+    "tag:worker-b": ["autogroup:admin"],
+    "tag:inbox": ["autogroup:admin"],
+    "tag:control": ["autogroup:admin"]
+  },
+  "grants": [
+    {"src": ["tag:worker-a", "tag:worker-b"], "dst": ["tag:inbox"], "ip": ["tcp:445"]}
+  ],
+  "tests": [
+    {"src": "tag:worker-a", "accept": ["tag:inbox:445"], "deny": ["tag:worker-b:22", "tag:control:443", "tag:inbox:22", "192.0.2.9:445"]},
+    {"src": "tag:worker-b", "accept": ["tag:inbox:445"], "deny": ["tag:worker-a:22", "tag:control:443", "tag:inbox:22", "192.0.2.9:445"]}
+  ]
+}

@@ -1,0 +1,139 @@
+"""Offline adapter contracts. This module opens no network connections."""
+
+import hashlib
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+
+
+class Refused(ValueError):
+    """A request could not be authorized."""
+
+
+ISSUE_READ = "github.issue.read"
+_ISSUE_STATE = {("example/project", 7): "open", ("example/project", 8): "closed"}
+_STATUS = {"working": "状態：作業中", "attention": "状態：要確認"}
+_WORKER = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def _worker_ok(value):
+    return isinstance(value, str) and _WORKER.fullmatch(value) is not None
+
+
+def _digest(ticket):
+    return hashlib.sha256(ticket.encode("ascii")).hexdigest()
+
+
+def iris_progress(item_id, request_id, generation, status):
+    """Encode a status-only progress note for an *already accepted* picker run."""
+    if (not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", item_id)
+            or not isinstance(request_id, str) or not 1 <= len(request_id) <= 128
+            or not request_id.isprintable()):
+        raise Refused("invalid board identity")
+    if type(generation) is not int or not 1 <= generation <= 2**53 - 1:
+        raise Refused("invalid board generation")
+    if not isinstance(status, str) or status not in _STATUS:
+        raise Refused("invalid board status")
+    return {"name": "board_progress_handoff", "arguments": {
+        "item_id": item_id, "request_id": request_id, "generation": generation,
+        "kind": "note", "text": _STATUS[status],
+    }}
+
+
+class FixtureGateway:
+    """Controller-side simulated gateway. Keep its database outside worker storage.
+
+    Only read() represents the worker-facing operation. Its worker parameter is
+    supplied by a trusted transport, not taken from the request. There is no
+    transport, GitHub client, upstream credential, or live backend in this demo.
+    """
+
+    def __init__(self, database, clock=time.time):
+        self.database = database
+        self.clock = clock
+        with self._transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS grants (
+                digest TEXT PRIMARY KEY, worker TEXT NOT NULL, issue INTEGER NOT NULL,
+                issued INTEGER NOT NULL, expires INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY, at INTEGER NOT NULL, decision TEXT NOT NULL,
+                worker TEXT, issue INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS usage (
+                worker TEXT PRIMARY KEY, minute INTEGER NOT NULL, reads INTEGER NOT NULL)""")
+
+    @contextmanager
+    def _transaction(self):
+        with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def _record(db, now, decision, worker=None, issue=None):
+        db.execute("INSERT INTO audit (at, decision, worker, issue) VALUES (?, ?, ?, ?)",
+                   (now, decision, worker, issue))
+        db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id) - 1024 FROM audit)")
+
+    def issue(self, worker, issue, ttl=60):
+        """Controller: mint a single-use ticket for one synthetic issue, up to 5 min."""
+        if (not _worker_ok(worker) or type(issue) is not int
+                or ("example/project", issue) not in _ISSUE_STATE
+                or type(ttl) is not int or not 1 <= ttl <= 300):
+            raise Refused("invalid grant")
+        ticket = secrets.token_hex(32)
+        with self._transaction() as db:
+            now = int(self.clock())
+            db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
+            if db.execute("SELECT count(*) FROM grants").fetchone()[0] >= 1024:
+                raise Refused("outstanding grant limit")
+            db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?)",
+                       (_digest(ticket), worker, issue, now, now + ttl))
+            self._record(db, now, "issued", worker, issue)
+        return ticket
+
+    def revoke_worker(self, worker):
+        """Controller: revoke every outstanding ticket for this worker."""
+        if not _worker_ok(worker):
+            raise Refused("invalid worker")
+        with self._transaction() as db:
+            removed = db.execute("DELETE FROM grants WHERE worker = ?", (worker,)).rowcount
+            self._record(db, int(self.clock()), "revoked", worker)
+        return removed
+
+    def read(self, worker, ticket, request):
+        """Consume a ticket for a read. Every error carries only a fixed reason."""
+        with self._transaction() as db:
+            now = int(self.clock())
+            valid = (type(request) is dict and request.keys() == {"operation", "repo", "issue"}
+                     and request["operation"] == ISSUE_READ and request["repo"] == "example/project"
+                     and type(request["issue"]) is int and 0 < request["issue"] < 2**31
+                     and _worker_ok(worker) and isinstance(ticket, str)
+                     and re.fullmatch("[0-9a-f]{64}", ticket))
+            issue = request["issue"] if valid else None
+            if valid:
+                db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
+                grant = db.execute("""SELECT 1 FROM grants WHERE digest = ? AND worker = ?
+                    AND issue = ? AND issued <= ? AND expires > ?""",
+                    (_digest(ticket), worker, issue, now, now)).fetchone()
+                valid = grant is not None
+            if valid:
+                minute = now // 60
+                db.execute("DELETE FROM usage WHERE minute < ?", (minute,))
+                budget = db.execute("SELECT reads, minute FROM usage WHERE worker = ?",
+                                    (worker,)).fetchone()
+                valid = budget is None or (budget[1] == minute and budget[0] < 5)
+            if valid:
+                db.execute("DELETE FROM grants WHERE digest = ?", (_digest(ticket),))
+                db.execute("""INSERT INTO usage VALUES (?, ?, 1)
+                    ON CONFLICT(worker) DO UPDATE SET reads = reads + 1""", (worker, minute))
+            self._record(db, now, "allowed" if valid else "denied",
+                         worker if _worker_ok(worker) else None, issue)
+        if not valid:
+            raise Refused("request refused")
+        return {"number": issue, "state": _ISSUE_STATE[("example/project", issue)]}
+
+    def audit_counts(self):
+        """Controller: read decision counts in the latest 1024 events."""
+        with self._transaction() as db:
+            return dict(db.execute("SELECT decision, count(*) FROM audit GROUP BY decision"))
