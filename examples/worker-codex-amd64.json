@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "arch": "amd64",
+  "modules": {
+    "codex": {
+      "version": "0.172.0",
+      "sha256": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d"
+    }
+  }
+}

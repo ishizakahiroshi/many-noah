@@ -30,7 +30,7 @@ def hash_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def bounded_read(path, limit):
+def bounded_read(path, limit, *, incoming=False):
     before = path.lstat()
     if (not stat.S_ISREG(before.st_mode) or before.st_size > limit
             or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
@@ -40,13 +40,15 @@ def bounded_read(path, limit):
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise ValueError("input changed during open")
+        if incoming and opened.st_nlink != 1:
+            raise ValueError("incoming files must have a single link")
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("input exceeds limit")
     return data
 
 
-def packet(worker, task, base, patch):
+def packet(worker, task, base, patch, checks=None):
     identifier(worker)
     identifier(task)
     if not isinstance(base, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base):
@@ -55,17 +57,27 @@ def packet(worker, task, base, patch):
         raise ValueError("invalid patch size")
     if not patch.startswith("diff --git ") or "\0" in patch or "GIT binary patch" in patch:
         raise ValueError("a text Git diff is required")
-    return json.dumps({"v": 1, "worker": worker, "task": task, "base": base, "patch": patch},
-                      ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    body = {"v": 1, "worker": worker, "task": task, "base": base, "patch": patch}
+    if checks is not None:
+        if not isinstance(checks, dict) or not set(checks).issubset({"unit", "integration", "lint", "type", "build"}):
+            raise ValueError("invalid verification summary")
+        for counts in checks.values():
+            if not isinstance(counts, dict) or set(counts) != {"passed", "failed", "skipped"}:
+                raise ValueError("invalid verification counters")
+            if any(type(n) is not int or not 0 <= n <= 1_000_000 for n in counts.values()):
+                raise ValueError("invalid verification count")
+        body["checks"] = checks
+    return json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
 def unpack(raw, worker):
     if len(raw) > MAX_PACKET:
         raise ValueError("packet exceeds limit")
     doc = json.loads(raw)
-    if not isinstance(doc, dict) or set(doc) != {"v", "worker", "task", "base", "patch"}:
+    fields = {"v", "worker", "task", "base", "patch"}
+    if not isinstance(doc, dict) or set(doc) not in (fields, fields | {"checks"}):
         raise ValueError("invalid packet")
-    if doc["worker"] != worker or packet(worker, doc["task"], doc["base"], doc["patch"]) != raw:
+    if doc["worker"] != worker or packet(worker, doc["task"], doc["base"], doc["patch"], doc.get("checks")) != raw:
         raise ValueError("worker mismatch or noncanonical packet")
     return doc
 
@@ -119,8 +131,8 @@ def insert(db, table, worker, item, data, capacity):
     db.execute(f"INSERT INTO {table} VALUES (?,?,?)", (worker, item, data))
 
 
-def queue(path, worker, task, base, patch):
-    raw = packet(worker, task, base, patch)
+def queue(path, worker, task, base, patch, checks=None):
+    raw = packet(worker, task, base, patch, checks)
     scan(patch)
     item = hash_bytes(raw)
     with database(path, "pending") as db:

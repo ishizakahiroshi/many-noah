@@ -38,6 +38,8 @@ Create one entry per selected command in `modules` (`claude`, `codex`, `devin`),
 5. On replacement, use `many-noah import NEW_VAULT KEY WORKER ID SEALED_FILE` followed by `many-noah restore NEW_VAULT KEY WORKER ID NEW_FILE`. The result is a JSON envelope. Check the task and base, review its patch and run `git apply --check` in an isolated clean checkout of that exact base. Apply only reviewed changes. Inspect the resulting files. The drill demonstrates this using synthetic text.
 6. For withdrawal, stop new assignments, revoke the worker's outstanding grants, detach its ingress identity, revoke provider sessions and close its share. Preserve protected generations and an offline copy through the retention period. Audit the source and key backups before disposing of an old image.
 
+To attach test evidence to a queue entry, use `--checks counts.json`. A valid example is `{"unit":{"passed":8,"failed":0,"skipped":1}}`. Each optional suite (unit, integration, lint, type or build) carries those three numeric counters. The receipt authenticates the stored bytes. The checkpoint producer supplies the counters and a reviewer still needs to verify their meaning.
+
 ## Publication
 
 Noah is a local candidate. MIT is the proposed license. Confirm the project and CLI name, trademark and package namespace before public release. Select the supported dependency versions and record their licenses and build artifacts, run the full tracked-file identity and secret scans, verify a clean offline recovery and qualify the supported system images. Actual SMB/NTFS, Tailscale, Drive, cloud state migration and credential workflows require deployment-specific evidence.

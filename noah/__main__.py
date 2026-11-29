@@ -40,6 +40,8 @@ def main(argv=None):
         sub = commands.add_parser(command)
         for field in fields:
             sub.add_argument(field, type=str if field in {"worker", "task", "base", "item"} else Path)
+        if command == "queue":
+            sub.add_argument("--checks", type=Path, help="JSON file with bounded verification counters")
     a = parser.parse_args(argv)
     try:
         if a.cmd in {"render", "doctor"}:
@@ -49,7 +51,8 @@ def main(argv=None):
             else:
                 print(json.dumps(w.reconcile(config, a.cache, a.dest)))
         elif a.cmd == "queue":
-            print(r.queue(a.spool, a.worker, a.task, a.base, r.bounded_read(a.patch, r.MAX_PATCH).decode()))
+            counts = json.loads(r.bounded_read(a.checks, 4096), object_pairs_hook=unique_fields) if a.checks else None
+            print(r.queue(a.spool, a.worker, a.task, a.base, r.bounded_read(a.patch, r.MAX_PATCH).decode(), counts))
         elif a.cmd == "send":
             r.publish_file(a.out, r.pending(a.spool, a.worker, a.item))
         elif a.cmd == "list-pending":
@@ -57,7 +60,7 @@ def main(argv=None):
         elif a.cmd == "list-generations":
             print(json.dumps(r.list_ids(a.vault, a.worker, protected=True)))
         elif a.cmd == "receive":
-            raw = r.bounded_read(a.input, r.MAX_PACKET)
+            raw = r.bounded_read(a.input, r.MAX_PACKET, incoming=True)
             if r.hash_bytes(raw) != a.item:
                 raise ValueError("unexpected checkpoint digest")
             print(r.receive(a.vault, r.bounded_read(a.key, 32), a.worker, raw))

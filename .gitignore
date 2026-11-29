@@ -1,5 +1,10 @@
 # === Python ===
 __pycache__/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.sealed
 *.py[cod]
 *$py.class
 *.egg-info/

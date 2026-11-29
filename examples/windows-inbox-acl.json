@@ -1,0 +1,13 @@
+{
+  "principals": {
+    "worker_a": "S-1-5-21-101-202-303-2101",
+    "worker_b": "S-1-5-21-101-202-303-2102",
+    "receiver": "S-1-5-21-101-202-303-3100"
+  },
+  "descriptors": {
+    "worker_share": "O:{receiver}G:{receiver}D:P(A;;FA;;;{receiver})(A;;0x1301bf;;;{worker})",
+    "worker_directory": "O:{receiver}G:{receiver}D:P(A;;FA;;;{receiver})(A;;0x22;;;{worker})",
+    "receiver_file": "O:{receiver}G:{receiver}D:P(A;;FA;;;{receiver})",
+    "vault_directory": "O:{receiver}G:{receiver}D:P(A;;FA;;;{receiver})"
+  }
+}

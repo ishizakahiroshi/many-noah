@@ -65,6 +65,15 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.generation(self.vault, "worker-a", r.hash_bytes(second))
 
+    def test_verification_summary_is_optional_and_bounded(self):
+        checks = {"unit": {"passed": 8, "failed": 0, "skipped": 1}}
+        raw = r.packet("worker-a", "build", BASE, PATCH, checks)
+        self.assertEqual(r.unpack(raw, "worker-a")["checks"], checks)
+        self.assertNotIn("checks", r.unpack(self.raw, "worker-a"))
+        for bad in [{"unit": {"log": "output"}}, {"unit": checks["unit"] | {"passed": True}}]:
+            with self.assertRaises(ValueError):
+                r.packet("worker-a", "build", BASE, PATCH, bad)
+
     def test_bounded_bad_or_secret_input_stays_in_staging(self):
         with self.assertRaises(ValueError):
             r.receive(self.vault, self.key, "worker-a", b"x" * (r.MAX_PACKET + 1))
@@ -98,6 +107,10 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.bounded_read(dest, 4)
         self.assertEqual(r.bounded_read(dest, 5), b"first")
+        alias = self.root / "linked-input"
+        os.link(dest, alias)
+        with self.assertRaises(ValueError):
+            r.bounded_read(alias, 5, incoming=True)
 
     def test_damage_is_detected_before_ack(self):
         r.queue(self.spool, "worker-a", "build", BASE, PATCH)
