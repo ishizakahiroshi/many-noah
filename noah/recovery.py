@@ -29,6 +29,10 @@ MAX_GENERATIONS = 64
 MAX_QUARANTINE = 8
 
 
+class CapacityReached(ValueError):
+    """Existing entries have to be retained until the operator can make room."""
+
+
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch("[a-z][a-z0-9-]{0,47}", value):
         raise ValueError("invalid identifier")
@@ -169,7 +173,7 @@ def insert(db, table, worker, item, data, capacity):
     if db.execute(f"SELECT 1 FROM {table} WHERE worker=? AND id=?", (worker, item)).fetchone():
         return
     if db.execute(f"SELECT COUNT(*) FROM {table} WHERE worker=?", (worker,)).fetchone()[0] >= capacity:
-        raise ValueError("capacity reached; retain pending data and alert operator")
+        raise CapacityReached("capacity reached; retain pending data and alert operator")
     db.execute(f"INSERT INTO {table} VALUES (?,?,?)", (worker, item, data))
 
 
@@ -288,8 +292,18 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
     if source is not None:
         raw = bounded_read(source, MAX_PACKET, incoming=True)
         observed = hash_bytes(raw)
-        with database(quarantine, "quarantine") as db:
-            insert(db, "quarantine", worker, observed, raw, MAX_QUARANTINE)
+        try:
+            with database(quarantine, "quarantine") as db:
+                insert(db, "quarantine", worker, observed, raw, MAX_QUARANTINE)
+        except CapacityReached:
+            if observed == expected and vault.is_file():
+                with closing(open_store(vault, "ro")) as db:
+                    stored = db.execute("SELECT data FROM generations WHERE worker=? AND id=?",
+                                        (worker, expected)).fetchone()
+                if stored is not None:
+                    decrypt(key, worker, expected, stored[0])
+                    return expected
+            raise
         if observed != expected:
             raise ValueError("unexpected checkpoint digest; snapshot retained")
     row = None

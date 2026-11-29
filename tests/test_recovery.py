@@ -162,6 +162,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(r.quarantined_ids(quarantine, "worker-a"), [self.item])
         self.assertEqual(r.quarantined_ids(quarantine, "worker-b"), [])
 
+    def test_full_quarantine_still_accepts_redelivery_of_verified_generation(self):
+        quarantine = self.root / "quarantine"
+        stage = self.root / "stage"
+        stage.write_bytes(self.raw)
+        r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, stage)
+        with mock.patch.object(r, "MAX_QUARANTINE", 1):
+            stage.write_bytes(b"incomplete transfer")
+            with self.assertRaises(ValueError):
+                r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, stage)
+            stage.write_bytes(self.raw)
+            self.assertEqual(r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, stage), self.item)
+            self.assertEqual(len(r.quarantined_ids(quarantine, "worker-a")), 1)
+
     def test_reads_do_not_create_missing_stores_and_roles_do_not_mix(self):
         with self.assertRaises(sqlite3.OperationalError):
             r.generation(self.vault, "worker-a", self.item)
