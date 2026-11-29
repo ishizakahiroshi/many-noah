@@ -56,6 +56,17 @@ def _link(path):
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
+def _command_directory(path, apply):
+    """Worker accounts need search permission on the path to each executable."""
+    if not path.exists():
+        if not apply:
+            return
+        path.mkdir(mode=0o755)
+        path.chmod(0o755)
+    if os.name != "nt" and not path.stat().st_mode & stat.S_IXOTH:
+        raise ValueError("managed command directory requires worker search permission")
+
+
 @contextmanager
 def _worker_lock(dest):
     # The administrative bin and cache must be inaccessible to worker writes.
@@ -93,7 +104,7 @@ def _inspect_bundle(compressed, directory, write):
     count = 0
     if directory is not None and os.name != "nt" and stat.S_IMODE(directory.stat().st_mode) != 0o755:
         raise ValueError("unexpected bundle root permissions")
-    with gzip.GzipFile(fileobj=compressed) as data:
+    with gzip.GzipFile(fileobj=compressed, mode="rb") as data:
         while True:
             header = data.read(512)
             if len(header) != 512:
@@ -196,8 +207,7 @@ def _bundle(cache, dest, entry, apply):
     store, target = dest / _BUNDLES, dest / "devin"
     if _link(dest) or _link(store) or (store.exists() and not store.is_dir()):
         raise ValueError("unexpected bundle store")
-    if apply:
-        store.mkdir(parents=True, exist_ok=True)
+    _command_directory(store, apply)
     old = None
     if _link(target):
         link = target.readlink().as_posix()
@@ -337,8 +347,9 @@ def reconcile(config, cache, dest, *, apply=False):
         if _link(path) or (path.exists() and (not path.is_dir() or (os.name != "nt" and path.stat().st_mode & 0o022))):
             raise ValueError("expected a dedicated administrator-controlled directory")
     if apply:
-        dest.mkdir(parents=True, exist_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
     with _worker_lock(dest) if apply else nullcontext():
+        _command_directory(dest, apply)
         return _reconcile(modules, cache, dest, apply)
 
 

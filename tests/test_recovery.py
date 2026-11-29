@@ -90,6 +90,14 @@ class RecoveryTests(unittest.TestCase):
             r.scan(PATCH.replace("+restored", "+" + private))
         self.assertFalse(self.vault.exists())
 
+    def test_accepts_portable_text_names_and_refuses_nonregular_file_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("notes/report.txt", "notes/作業.txt"):
+                r.check_patch_paths(PATCH.replace("readme", name), directory)
+            link_change = PATCH.replace("--- a/readme", "index 1234567..abcdef1 120000\n--- a/readme")
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                r.check_patch_paths(link_change, directory)
+
     def test_spool_and_vault_capacity_preserve_prior_items(self):
         with mock.patch.object(r, "MAX_SPOOL", 1), mock.patch.object(r, "MAX_GENERATIONS", 1):
             r.queue(self.spool, "worker-a", "build", BASE, PATCH)
@@ -123,6 +131,36 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             r.acknowledge(self.spool, self.vault, self.key, "worker-a", self.item)
         self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+
+    def test_ingest_keeps_a_bounded_snapshot_and_retries_after_receiver_returns(self):
+        staging = self.root / "incoming"
+        quarantine = self.root / "quarantine"
+        staging.write_bytes(self.raw)
+        with mock.patch.object(r.shutil, "which", return_value=None), self.assertRaises(ValueError):
+            r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, staging)
+        self.assertEqual(r.quarantined_ids(quarantine, "worker-a"), [self.item])
+        staging.write_bytes(b"changed at source")
+        with mock.patch.object(r, "MAX_QUARANTINE", 1), self.assertRaisesRegex(ValueError, "capacity"):
+            r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, staging)
+        self.assertFalse(self.vault.exists())
+        for _ in range(2):
+            self.assertEqual(r.ingest(self.vault, self.key, quarantine, "worker-a", self.item), self.item)
+        self.assertEqual(r.quarantined_ids(quarantine, "worker-a"), [])
+        self.assertEqual(r.decrypt(self.key, "worker-a", self.item,
+                                   r.generation(self.vault, "worker-a", self.item)), self.raw)
+
+    def test_quarantine_rejects_mismatch_and_never_mixes_with_vault(self):
+        source = self.root / "in"
+        source.write_bytes(self.raw)
+        with self.assertRaisesRegex(ValueError, "separate"):
+            r.ingest(self.vault, self.key, self.vault, "worker-a", self.item, source)
+        self.assertFalse(self.vault.exists())
+        quarantine = self.root / "quarantine"
+        with self.assertRaisesRegex(ValueError, "unexpected checkpoint"):
+            r.ingest(self.vault, self.key, quarantine, "worker-a", "f" * 64, source)
+        self.assertFalse(self.vault.exists())
+        self.assertEqual(r.quarantined_ids(quarantine, "worker-a"), [self.item])
+        self.assertEqual(r.quarantined_ids(quarantine, "worker-b"), [])
 
     def test_reads_do_not_create_missing_stores_and_roles_do_not_mix(self):
         with self.assertRaises(sqlite3.OperationalError):

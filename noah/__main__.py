@@ -27,7 +27,9 @@ def main(argv=None):
         "send": ("spool", "worker", "item", "out"),
         "list-pending": ("spool", "worker"),
         "list-generations": ("vault", "worker"),
+        "list-quarantine": ("quarantine", "worker"),
         "receive": ("vault", "key", "worker", "item", "input"),
+        "ingest": ("vault", "key", "quarantine", "worker", "item"),
         "export": ("vault", "worker", "item", "out"),
         "import": ("vault", "key", "worker", "item", "input"),
         "restore": ("vault", "key", "worker", "item", "out"),
@@ -42,6 +44,8 @@ def main(argv=None):
             sub.add_argument(field, type=str if field in {"worker", "task", "base", "item"} else Path)
         if command == "queue":
             sub.add_argument("--checks", type=Path, help="JSON file with bounded verification counters")
+        if command == "ingest":
+            sub.add_argument("input", type=Path, nargs="?", help="staging file, or omit to retry a retained snapshot")
     a = parser.parse_args(argv)
     try:
         if a.cmd in {"render", "doctor"}:
@@ -59,11 +63,15 @@ def main(argv=None):
             print(json.dumps(r.list_ids(a.spool, a.worker, protected=False)))
         elif a.cmd == "list-generations":
             print(json.dumps(r.list_ids(a.vault, a.worker, protected=True)))
+        elif a.cmd == "list-quarantine":
+            print(json.dumps(r.quarantined_ids(a.quarantine, a.worker)))
         elif a.cmd == "receive":
             raw = r.bounded_read(a.input, r.MAX_PACKET, incoming=True)
             if r.hash_bytes(raw) != a.item:
                 raise ValueError("unexpected checkpoint digest")
             print(r.receive(a.vault, r.bounded_read(a.key, 32), a.worker, raw))
+        elif a.cmd == "ingest":
+            print(r.ingest(a.vault, r.bounded_read(a.key, 32), a.quarantine, a.worker, a.item, a.input))
         elif a.cmd == "export":
             r.publish_file(a.out, r.generation(a.vault, a.worker, a.item))
         elif a.cmd == "import":
@@ -87,7 +95,7 @@ def main(argv=None):
             envelope = json.loads(raw, object_pairs_hook=unique_fields)
             if not isinstance(envelope, dict) or set(envelope) != {"ticket", "request"}:
                 raise ValueError("invalid gateway envelope")
-            reply = FixtureGateway(a.database).read(a.worker, envelope["ticket"], envelope["request"])
+            reply = FixtureGateway(a.database, create=False).read(a.worker, envelope["ticket"], envelope["request"])
             print(json.dumps(reply))
     except (OSError, ValueError, TypeError, KeyError, RecursionError, r.sqlite3.Error,
             r.subprocess.TimeoutExpired, InvalidSignature, InvalidTag):

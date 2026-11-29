@@ -45,6 +45,24 @@ class AdapterTests(unittest.TestCase):
             self.gateway.read("worker-b", ticket, self.request)
         self.assertEqual(self.gateway.read(self.worker, ticket, self.request)["number"], 7)
 
+    def test_gateway_requires_its_own_store_and_worker_read_never_creates_one(self):
+        other = self.database.with_name("other.db")
+        with self.assertRaises(sqlite3.OperationalError):
+            FixtureGateway(other, create=False)
+        self.assertFalse(other.exists())
+        with closing(sqlite3.connect(other)) as db, db:
+            db.execute("CREATE TABLE generations (id INTEGER)")
+        original = other.read_bytes()
+        with self.assertRaises(Refused):
+            FixtureGateway(other)
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_upgrades_the_original_three_table_gateway(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE retired")
+            db.execute("DROP TABLE clock_state")
+        self.assertTrue(FixtureGateway(self.database, create=False).issue(self.worker, 7))
+
     def test_expiry_and_invalid_grants(self):
         ticket = self.gateway.issue(self.worker, 8, ttl=2)
         request = self.request | {"issue": 8}

@@ -11,6 +11,14 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+try:
+    from ntpath import isreserved as windows_reserved
+except ImportError:  # Python 3.11 and 3.12
+    from pathlib import PureWindowsPath
+
+    def windows_reserved(name):
+        return PureWindowsPath(name).is_reserved()
+
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -18,6 +26,7 @@ MAX_PATCH = 1024 * 1024
 MAX_PACKET = 7 * MAX_PATCH
 MAX_SPOOL = 8
 MAX_GENERATIONS = 64
+MAX_QUARANTINE = 8
 
 
 def identifier(value):
@@ -82,16 +91,38 @@ def unpack(raw, worker):
     return doc
 
 
+def check_patch_paths(text, directory):
+    # numstat reports the destination. Reverse the patch to inspect the source
+    # too (including renames). The receiver never applies these bytes.
+    for reverse in ([], ["--reverse"]):
+        checked = subprocess.run(["git", "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(),
+                                 cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        if checked.returncode or not checked.stdout.endswith(b"\0"):
+            raise ValueError("malformed or empty Git diff")
+        for record in checked.stdout[:-1].split(b"\0"):
+            added, removed, name = record.decode("utf-8").split("\t", 2)
+            if not added.isdecimal() or not removed.isdecimal():
+                raise ValueError("expected a text change")
+            for part in name.split("/"):
+                if (not part or part.endswith((".", " ")) or part.casefold() == ".git"
+                        or re.fullmatch(r"git~[0-9]+", part, re.IGNORECASE)
+                        or re.search(r'[\\:<>"|?*\x00-\x1f\x7f]', part)
+                        or windows_reserved(part)):
+                    raise ValueError("expected a portable repository-relative file path")
+    for line in text.split("\n"):
+        if line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index ")):
+            mode = line.rsplit(" ", 1)[-1]
+            if re.fullmatch(r"[0-7]{6}", mode) and mode not in {"100644", "100755"}:
+                raise ValueError("expected a regular file change")
+
+
 def scan(text):
     executable = shutil.which("gitleaks")
     if not executable:
         raise ValueError("receiver requires gitleaks on its trusted PATH")
     # No repo-local scan configuration or allow annotations from the worker.
     with tempfile.TemporaryDirectory() as isolated:
-        checked = subprocess.run(["git", "apply", "--numstat", "-z", "-"], input=text.encode(),
-                                 cwd=isolated, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
-        if checked.returncode or not checked.stdout:
-            raise ValueError("malformed or empty Git diff")
+        check_patch_paths(text, isolated)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS_")}
         result = subprocess.run([executable, "stdin", "--redact", "--ignore-gitleaks-allow",
                                  "--no-banner", "--exit-code", "7"], input=text.encode(),
@@ -110,8 +141,12 @@ def database(path, table, *, create=True):
     # These are trusted local files. Never open SQLite on an inbound network share.
     with closing(open_store(path, "rwc" if create else "rw")) as db:
         db.execute("BEGIN IMMEDIATE")
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if tables and table not in tables:
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('view','table')")
+                  if not name.startswith("sqlite_")}
+        allowed = [{table}]
+        if table == "generations":
+            allowed.append({table, "vault_identity"})
+        if (tables or not create) and tables not in allowed:
             raise ValueError("incorrect local store")
         db.execute(f"CREATE TABLE IF NOT EXISTS {table} (worker TEXT, id TEXT, data BLOB NOT NULL, PRIMARY KEY(worker,id))")
         try:
@@ -156,6 +191,14 @@ def pending(path, worker, item):
 
 def list_ids(path, worker, *, protected):
     table = "generations" if protected else "pending"
+    return _list_ids(path, worker, table)
+
+
+def quarantined_ids(path, worker):
+    return _list_ids(path, worker, "quarantine")
+
+
+def _list_ids(path, worker, table):
     if not path.is_file():
         raise ValueError("unknown local store")
     with closing(open_store(path, "ro")) as db:
@@ -234,6 +277,37 @@ def receive(vault, key, worker, raw):
 def generation(vault, worker, item):
     with closing(open_store(vault, "ro")) as db:
         return lookup(db, "generations", worker, item)
+
+
+def ingest(vault, key, quarantine, worker, expected, source=None):
+    """Promote a private snapshot. Keep rejected inputs for bounded local review."""
+    associated_data(worker, expected)
+    if (vault.resolve() == quarantine.resolve() or
+            (vault.exists() and quarantine.exists() and vault.samefile(quarantine))):
+        raise ValueError("use separate quarantine and vault stores")
+    if source is not None:
+        raw = bounded_read(source, MAX_PACKET, incoming=True)
+        observed = hash_bytes(raw)
+        with database(quarantine, "quarantine") as db:
+            insert(db, "quarantine", worker, observed, raw, MAX_QUARANTINE)
+        if observed != expected:
+            raise ValueError("unexpected checkpoint digest; snapshot retained")
+    row = None
+    if quarantine.exists():
+        with closing(open_store(quarantine, "ro")) as db:
+            row = db.execute("SELECT data FROM quarantine WHERE worker=? AND id=?", (worker, expected)).fetchone()
+    if row is None:
+        # Another successful receiver may have promoted and removed this row.
+        decrypt(key, worker, expected, generation(vault, worker, expected))
+        return expected
+    raw = row[0]
+    if hash_bytes(raw) != expected:
+        raise ValueError("damaged quarantine snapshot")
+    item = receive(vault, key, worker, raw)
+    decrypt(key, worker, item, generation(vault, worker, item))
+    with database(quarantine, "quarantine", create=False) as db:
+        db.execute("DELETE FROM quarantine WHERE worker=? AND id=?", (worker, item))
+    return item
 
 
 def acknowledge(spool, vault, key, worker, item):

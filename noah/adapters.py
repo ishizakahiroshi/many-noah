@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 
 class Refused(ValueError):
@@ -50,10 +51,25 @@ class FixtureGateway:
     transport, GitHub client, upstream credential, or live backend in this demo.
     """
 
-    def __init__(self, database, clock=time.time):
-        self.database = database
+    def __init__(self, database, clock=time.time, *, create=True):
+        self.database = Path(database).resolve().as_uri()
         self.clock = clock
-        with self._transaction() as db:
+        with self._transaction(create=create) as db:
+            tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('view','table')")
+                      if not name.startswith("sqlite_")}
+            original = {"grants", "audit", "usage"}
+            current = original | {"retired", "clock_state"}
+            if tables != original and tables != current and not (create and not tables):
+                raise Refused("incorrect gateway store")
+            columns = {
+                "grants": ("digest", "worker", "issue", "issued", "expires"),
+                "audit": ("id", "at", "decision", "worker", "issue"),
+                "usage": ("worker", "minute", "reads"),
+                "retired": ("worker",), "clock_state": ("id", "last_seen"),
+            }
+            for name in tables:
+                if tuple(row[1] for row in db.execute(f"PRAGMA table_info({name})")) != columns[name]:
+                    raise Refused("incorrect gateway schema")
             db.execute("""CREATE TABLE IF NOT EXISTS grants (
                 digest TEXT PRIMARY KEY, worker TEXT NOT NULL, issue INTEGER NOT NULL,
                 issued INTEGER NOT NULL, expires INTEGER NOT NULL)""")
@@ -67,8 +83,9 @@ class FixtureGateway:
             db.execute("INSERT OR IGNORE INTO clock_state SELECT 1, COALESCE(MAX(at), 0) FROM audit")
 
     @contextmanager
-    def _transaction(self):
-        with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
+    def _transaction(self, *, create=False):
+        mode = "rwc" if create else "rw"
+        with closing(sqlite3.connect(self.database + "?mode=" + mode, uri=True, timeout=5)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 

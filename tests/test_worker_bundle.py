@@ -81,6 +81,23 @@ class WorkerBundleTests(unittest.TestCase):
         self.assertEqual(manual.read_bytes(), b"drift!")
 
     @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_strict_umask_and_existing_private_command_directory(self):
+        modules = self.bundle()
+        previous = os.umask(0o077)
+        try:
+            self.assertEqual(self.apply(modules)["devin"], "install")
+        finally:
+            os.umask(previous)
+        store = self.dest / w._BUNDLES
+        for directory in (self.dest, store):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+            directory.chmod(0o700)
+            with self.assertRaises(ValueError):
+                self.apply(modules)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            directory.chmod(0o755)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
     def test_rejects_writable_generation_and_ancestor_directories(self):
         config = self.bundle()
         self.apply(config)
