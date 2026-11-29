@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "arch": "amd64",
+  "modules": {
+    "claude": {
+      "version": "2.1.326",
+      "sha256": "b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37"
+    }
+  }
+}

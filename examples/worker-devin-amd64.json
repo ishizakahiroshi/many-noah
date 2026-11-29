@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "arch": "amd64",
+  "modules": {
+    "devin": {
+      "version": "3000.15.14",
+      "sha256": "d219f885ed601d1424ae2ecdf5b37441cf60f15a38a4961d2a6f0b41ec913f28",
+      "format": "tar.gz"
+    }
+  }
+}

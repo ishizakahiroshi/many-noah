@@ -101,11 +101,18 @@ def scan(text):
         raise ValueError("checkpoint rejected by scanner" if result.returncode == 7 else "scanner failed")
 
 
+def open_store(path, mode):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=15)
+
+
 @contextmanager
-def database(path, table):
+def database(path, table, *, create=True):
     # These are trusted local files. Never open SQLite on an inbound network share.
-    with closing(sqlite3.connect(path, timeout=15)) as db:
+    with closing(open_store(path, "rwc" if create else "rw")) as db:
         db.execute("BEGIN IMMEDIATE")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables and table not in tables:
+            raise ValueError("incorrect local store")
         db.execute(f"CREATE TABLE IF NOT EXISTS {table} (worker TEXT, id TEXT, data BLOB NOT NULL, PRIMARY KEY(worker,id))")
         try:
             yield db
@@ -143,7 +150,7 @@ def queue(path, worker, task, base, patch, checks=None):
 
 
 def pending(path, worker, item):
-    with database(path, "pending") as db:
+    with closing(open_store(path, "ro")) as db:
         return lookup(db, "pending", worker, item)
 
 
@@ -151,7 +158,7 @@ def list_ids(path, worker, *, protected):
     table = "generations" if protected else "pending"
     if not path.is_file():
         raise ValueError("unknown local store")
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(open_store(path, "ro")) as db:
         return [row[0] for row in db.execute(
             f"SELECT id FROM {table} WHERE worker=? ORDER BY rowid", (identifier(worker),))]
 
@@ -225,7 +232,7 @@ def receive(vault, key, worker, raw):
 
 
 def generation(vault, worker, item):
-    with database(vault, "generations") as db:
+    with closing(open_store(vault, "ro")) as db:
         return lookup(db, "generations", worker, item)
 
 
@@ -236,7 +243,7 @@ def acknowledge(spool, vault, key, worker, item):
 
 
 def remove_confirmed(spool, worker, item):
-    with database(spool, "pending") as db:
+    with database(spool, "pending", create=False) as db:
         row = db.execute("SELECT data FROM pending WHERE worker=? AND id=?", (worker, item)).fetchone()
         if row is not None and hash_bytes(row[0]) != item:
             raise ValueError("receipt mismatch")

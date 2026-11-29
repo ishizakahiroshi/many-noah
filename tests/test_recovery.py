@@ -35,6 +35,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(item, self.item)
         inbox = self.root / "staged"
         # PC offline: sender can restart with the same bounded queue.
+        with self.assertRaises(FileNotFoundError):
+            r.publish_file(self.root / "offline" / "packet", r.pending(self.spool, "worker-a", item))
+        self.assertEqual(r.list_ids(self.spool, "worker-a", protected=False), [item])
         for _ in range(2):
             r.publish_file(inbox, r.pending(self.spool, "worker-a", item))
         with self.assertRaises(ValueError):
@@ -119,6 +122,15 @@ class RecoveryTests(unittest.TestCase):
             db.execute("UPDATE generations SET data=zeroblob(length(data))")
         with self.assertRaises(InvalidTag):
             r.acknowledge(self.spool, self.vault, self.key, "worker-a", self.item)
+        self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+
+    def test_reads_do_not_create_missing_stores_and_roles_do_not_mix(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            r.generation(self.vault, "worker-a", self.item)
+        self.assertFalse(self.vault.exists())
+        r.queue(self.spool, "worker-a", "build", BASE, PATCH)
+        with self.assertRaisesRegex(ValueError, "incorrect local store"):
+            r.receive(self.spool, self.key, "worker-a", self.raw)
         self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
 
     def test_worker_ack_needs_only_pinned_public_key(self):
