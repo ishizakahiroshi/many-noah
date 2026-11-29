@@ -2,6 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import json
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -62,10 +65,38 @@ class AdapterTests(unittest.TestCase):
         before = [self.gateway.issue(self.worker, 7) for _ in range(2)]
         after = self.gateway.issue("worker-b", 7)
         self.assertEqual(self.gateway.revoke_worker(self.worker), 2)
+        with self.assertRaises(Refused):
+            self.reopen().issue(self.worker, 7)
         for ticket in before:
             with self.assertRaises(Refused):
                 self.reopen().read(self.worker, ticket, self.request)
         self.assertEqual(self.gateway.read("worker-b", after, self.request)["state"], "open")
+
+    def test_denied_request_advances_clock_across_restart(self):
+        ticket = self.gateway.issue(self.worker, 7, ttl=10)
+        self.now += 12
+        with self.assertRaises(Refused):
+            self.gateway.read(self.worker, ticket, {})
+        self.now -= 8
+        with self.assertRaises(Refused):
+            self.reopen().issue(self.worker, 7)
+        with self.assertRaises(Refused):
+            self.reopen().read(self.worker, ticket, self.request)
+        self.now += 9
+        self.assertTrue(self.reopen().issue(self.worker, 7))
+
+    def test_stdio_read_returns_only_authorized_fields(self):
+        gateway = FixtureGateway(self.database)
+        ticket = gateway.issue(self.worker, 7)
+        command = [sys.executable, "-m", "noah", "gateway-read", str(self.database), self.worker]
+        payload = json.dumps({"ticket": ticket, "request": self.request})
+        first = subprocess.run(command, input=payload, text=True, capture_output=True, timeout=10, check=True)
+        self.assertEqual(json.loads(first.stdout), {"number": 7, "state": "open"})
+        for invalid in [payload, " " * 4097]:
+            denied = subprocess.run(command, input=invalid, text=True, capture_output=True, timeout=10)
+            self.assertEqual(denied.returncode, 1)
+            self.assertEqual(denied.stdout, "")
+            self.assertNotIn(ticket, denied.stderr)
 
     def test_spend_once_across_connections(self):
         ticket = self.gateway.issue(self.worker, 7)

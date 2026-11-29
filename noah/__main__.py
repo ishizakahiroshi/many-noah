@@ -4,9 +4,17 @@ import json
 import sys
 from pathlib import Path
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from . import recovery as r
 from . import worker as w
+from .adapters import FixtureGateway
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
 
 
 def main(argv=None):
@@ -17,11 +25,16 @@ def main(argv=None):
         "doctor": ("config", "cache", "dest"),
         "queue": ("spool", "worker", "task", "base", "patch"),
         "send": ("spool", "worker", "item", "out"),
+        "list-pending": ("spool", "worker"),
+        "list-generations": ("vault", "worker"),
         "receive": ("vault", "key", "worker", "item", "input"),
         "export": ("vault", "worker", "item", "out"),
         "import": ("vault", "key", "worker", "item", "input"),
         "restore": ("vault", "key", "worker", "item", "out"),
         "ack-local": ("spool", "vault", "key", "worker", "item"),
+        "receipt": ("vault", "key", "signer", "worker", "item", "out"),
+        "ack": ("spool", "verifier", "worker", "item", "input"),
+        "gateway-read": ("database", "worker"),
     }
     for command, fields in definitions.items():
         sub = commands.add_parser(command)
@@ -30,7 +43,7 @@ def main(argv=None):
     a = parser.parse_args(argv)
     try:
         if a.cmd in {"render", "doctor"}:
-            config = json.loads(r.bounded_read(a.config, 16384))
+            config = json.loads(r.bounded_read(a.config, 16384), object_pairs_hook=unique_fields)
             if a.cmd == "render":
                 print(w.cloud_init(config), end="")
             else:
@@ -39,6 +52,10 @@ def main(argv=None):
             print(r.queue(a.spool, a.worker, a.task, a.base, r.bounded_read(a.patch, r.MAX_PATCH).decode()))
         elif a.cmd == "send":
             r.publish_file(a.out, r.pending(a.spool, a.worker, a.item))
+        elif a.cmd == "list-pending":
+            print(json.dumps(r.list_ids(a.spool, a.worker, protected=False)))
+        elif a.cmd == "list-generations":
+            print(json.dumps(r.list_ids(a.vault, a.worker, protected=True)))
         elif a.cmd == "receive":
             raw = r.bounded_read(a.input, r.MAX_PACKET)
             if r.hash_bytes(raw) != a.item:
@@ -55,8 +72,22 @@ def main(argv=None):
             r.publish_file(a.out, raw)
         elif a.cmd == "ack-local":
             r.acknowledge(a.spool, a.vault, r.bounded_read(a.key, 32), a.worker, a.item)
+        elif a.cmd == "receipt":
+            signature = r.receipt(a.vault, r.bounded_read(a.key, 32), r.bounded_read(a.signer, 32), a.worker, a.item)
+            r.publish_file(a.out, signature)
+        elif a.cmd == "ack":
+            r.accept_receipt(a.spool, r.bounded_read(a.verifier, 32), a.worker, a.item, r.bounded_read(a.input, 64))
+        elif a.cmd == "gateway-read":
+            raw = sys.stdin.buffer.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("gateway request exceeds limit")
+            envelope = json.loads(raw, object_pairs_hook=unique_fields)
+            if not isinstance(envelope, dict) or set(envelope) != {"ticket", "request"}:
+                raise ValueError("invalid gateway envelope")
+            reply = FixtureGateway(a.database).read(a.worker, envelope["ticket"], envelope["request"])
+            print(json.dumps(reply))
     except (OSError, ValueError, TypeError, KeyError, RecursionError, r.sqlite3.Error,
-            r.subprocess.TimeoutExpired, InvalidTag):
+            r.subprocess.TimeoutExpired, InvalidSignature, InvalidTag):
         print("operation failed; verify inputs, capacity, key and trusted scanner", file=sys.stderr)
         return 1
     return 0

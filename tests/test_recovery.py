@@ -9,7 +9,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from noah import recovery as r
 from noah import worker as w
 
@@ -41,6 +42,9 @@ class RecoveryTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             ids = list(pool.map(lambda _: r.receive(self.vault, self.key, "worker-a", inbox.read_bytes()), range(3)))
         self.assertEqual(ids, [item] * 3)
+        self.assertEqual(r.list_ids(self.spool, "worker-a", protected=False), [item])
+        self.assertEqual(r.list_ids(self.vault, "worker-a", protected=True), [item])
+        self.assertEqual(r.list_ids(self.vault, "worker-b", protected=True), [])
         for _ in range(2):
             r.acknowledge(self.spool, self.vault, self.key, "worker-a", item)
         with self.assertRaises(ValueError):
@@ -103,6 +107,24 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             r.acknowledge(self.spool, self.vault, self.key, "worker-a", self.item)
         self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+
+    def test_worker_ack_needs_only_pinned_public_key(self):
+        signer = Ed25519PrivateKey.generate()
+        verifier = signer.public_key().public_bytes_raw()
+        r.queue(self.spool, "worker-a", "build", BASE, PATCH)
+        r.receive(self.vault, self.key, "worker-a", self.raw)
+        sig = r.receipt(self.vault, self.key, signer.private_bytes_raw(), "worker-a", self.item)
+        for worker, item in [("worker-b", self.item), ("worker-a", "0" * 64)]:
+            with self.assertRaises(InvalidSignature):
+                r.accept_receipt(self.spool, verifier, worker, item, sig)
+        with self.assertRaises(InvalidSignature):
+            r.accept_receipt(self.spool, Ed25519PrivateKey.generate().public_key().public_bytes_raw(),
+                             "worker-a", self.item, sig)
+        self.assertEqual(r.pending(self.spool, "worker-a", self.item), self.raw)
+        for _ in range(2):
+            r.accept_receipt(self.spool, verifier, "worker-a", self.item, sig)
+        with self.assertRaises(ValueError):
+            r.pending(self.spool, "worker-a", self.item)
 
 
 class WorkerTests(unittest.TestCase):

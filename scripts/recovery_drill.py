@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -45,7 +47,12 @@ def drill(root):
     if cli("receive", vault, key, worker, item, inbox) != item:
         raise RuntimeError("receiver digest mismatch")
     cli("export", vault, worker, item, offline)
-    cli("ack-local", spool, vault, key, worker, item)
+    signer = Ed25519PrivateKey.generate()
+    signer_path, verifier_path, receipt_path = (root / n for n in ("sign-key", "verify-key", "receipt"))
+    signer_path.write_bytes(signer.private_bytes_raw())
+    verifier_path.write_bytes(signer.public_key().public_bytes_raw())
+    cli("receipt", vault, key, signer_path, worker, item, receipt_path)
+    cli("ack", spool, verifier_path, worker, item, receipt_path)
     (first / "uncheckpointed.txt").write_bytes(b"later work\n")
     lost_at = time.monotonic()
     first.rename(root / "unavailable-first")

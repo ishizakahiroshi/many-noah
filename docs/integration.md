@@ -10,6 +10,8 @@ The controller owns the database and trusted clock. A worker with direct access 
 
 On worker loss, block further issuance for its identity at the controller, call `revoke_worker`, disable the identity at the transport and revoke any provider-side session. Rebuild the replacement under a new identity. Restoring a previous gateway database may revive spent tickets. Start a new ticket database after recovery and issue fresh approved tickets. Keep an audit archive separately.
 
+The trusted controller can start `many-noah gateway-read DATABASE WORKER` with a fixed database and authenticated worker name. Send one JSON object with `ticket` and `request` on standard input, then close input. The command accepts up to 4 KiB, returns the fixture issue state and exits. Never expose its process arguments or filesystem to the worker. The database persists the highest observed authorization time. If its clock moves backwards it refuses reads and issuance until time catches up. Worker retirement remains available during that interval and blocks subsequent issuance for that identity.
+
 ## Many Iris progress
 
 The picker accepts the assigned work and obtains the board-issued generation. Keep its item ID, request ID and generation together. After checkpointing locally, call `iris_progress(item_id, request_id, generation, "working")`. For an operation requiring attention, use `"attention"`. The return value can be passed to the picker's existing `BoardClient.call(name, arguments)`. Both notes use the exact status-only vocabulary. The adapter supplies no free text, external reference, artifact path, credential, or team/project name.

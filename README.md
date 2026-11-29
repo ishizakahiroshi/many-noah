@@ -2,7 +2,7 @@
 
 Many Noah preserves a worker definition and a reviewable Git checkpoint so an operator can rebuild the work on another machine. This local prototype separates the worker, the receiving PC and the recovery key. The offline adapters model a single approved operation and an existing Iris assignment.
 
-Run from a checkout with Python 3.11+, Git, gitleaks and the Python dependencies in `pyproject.toml`.
+Use Python 3.11+, Git and gitleaks. Install the pinned Python dependencies with `uv sync --locked` and activate that environment, or prefix the commands below with `uv run --locked`.
 
 ```sh
 python -m noah --help

@@ -62,6 +62,9 @@ class FixtureGateway:
                 worker TEXT, issue INTEGER)""")
             db.execute("""CREATE TABLE IF NOT EXISTS usage (
                 worker TEXT PRIMARY KEY, minute INTEGER NOT NULL, reads INTEGER NOT NULL)""")
+            db.execute("CREATE TABLE IF NOT EXISTS retired (worker TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS clock_state (id INTEGER PRIMARY KEY, last_seen INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO clock_state SELECT 1, COALESCE(MAX(at), 0) FROM audit")
 
     @contextmanager
     def _transaction(self):
@@ -75,21 +78,31 @@ class FixtureGateway:
                    (now, decision, worker, issue))
         db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id) - 1024 FROM audit)")
 
+    def _observe_time(self, db):
+        wall = int(self.clock())
+        last = db.execute("SELECT last_seen FROM clock_state WHERE id=1").fetchone()[0]
+        effective = max(wall, last)
+        db.execute("UPDATE clock_state SET last_seen=? WHERE id=1", (effective,))
+        db.execute("DELETE FROM grants WHERE expires <= ?", (effective,))
+        return effective, wall >= last
+
     def issue(self, worker, issue, ttl=60):
         """Controller: mint a single-use ticket for one synthetic issue, up to 5 min."""
-        if (not _worker_ok(worker) or type(issue) is not int
-                or ("example/project", issue) not in _ISSUE_STATE
-                or type(ttl) is not int or not 1 <= ttl <= 300):
-            raise Refused("invalid grant")
-        ticket = secrets.token_hex(32)
         with self._transaction() as db:
-            now = int(self.clock())
-            db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
-            if db.execute("SELECT count(*) FROM grants").fetchone()[0] >= 1024:
-                raise Refused("outstanding grant limit")
-            db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?)",
-                       (_digest(ticket), worker, issue, now, now + ttl))
-            self._record(db, now, "issued", worker, issue)
+            now, current = self._observe_time(db)
+            valid = (current and _worker_ok(worker) and type(issue) is int
+                     and ("example/project", issue) in _ISSUE_STATE and type(ttl) is int and 1 <= ttl <= 300
+                     and not db.execute("SELECT 1 FROM retired WHERE worker=?", (worker,)).fetchone()
+                     and db.execute("SELECT count(*) FROM grants").fetchone()[0] < 1024)
+            if valid:
+                ticket = secrets.token_hex(32)
+                db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?)",
+                           (_digest(ticket), worker, issue, now, now + ttl))
+                self._record(db, now, "issued", worker, issue)
+            else:
+                self._record(db, now, "denied")
+        if not valid:
+            raise Refused("invalid grant")
         return ticket
 
     def revoke_worker(self, worker):
@@ -97,22 +110,23 @@ class FixtureGateway:
         if not _worker_ok(worker):
             raise Refused("invalid worker")
         with self._transaction() as db:
+            now, _ = self._observe_time(db)
+            db.execute("INSERT OR IGNORE INTO retired VALUES (?)", (worker,))
             removed = db.execute("DELETE FROM grants WHERE worker = ?", (worker,)).rowcount
-            self._record(db, int(self.clock()), "revoked", worker)
+            self._record(db, now, "revoked", worker)
         return removed
 
     def read(self, worker, ticket, request):
         """Consume a ticket for a read. Every error carries only a fixed reason."""
         with self._transaction() as db:
-            now = int(self.clock())
-            valid = (type(request) is dict and request.keys() == {"operation", "repo", "issue"}
+            now, current = self._observe_time(db)
+            valid = (current and type(request) is dict and request.keys() == {"operation", "repo", "issue"}
                      and request["operation"] == ISSUE_READ and request["repo"] == "example/project"
                      and type(request["issue"]) is int and 0 < request["issue"] < 2**31
                      and _worker_ok(worker) and isinstance(ticket, str)
                      and re.fullmatch("[0-9a-f]{64}", ticket))
             issue = request["issue"] if valid else None
             if valid:
-                db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
                 grant = db.execute("""SELECT 1 FROM grants WHERE digest = ? AND worker = ?
                     AND issue = ? AND issued <= ? AND expires > ?""",
                     (_digest(ticket), worker, issue, now, now)).fetchone()

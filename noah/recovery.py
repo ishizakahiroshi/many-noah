@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 MAX_PATCH = 1024 * 1024
 MAX_PACKET = 7 * MAX_PATCH
@@ -134,6 +135,15 @@ def pending(path, worker, item):
         return lookup(db, "pending", worker, item)
 
 
+def list_ids(path, worker, *, protected):
+    table = "generations" if protected else "pending"
+    if not path.is_file():
+        raise ValueError("unknown local store")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return [row[0] for row in db.execute(
+            f"SELECT id FROM {table} WHERE worker=? ORDER BY rowid", (identifier(worker),))]
+
+
 def publish_file(target, payload):
     # Link a fully written inode to a fresh name. Existing generations stay intact.
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
@@ -210,10 +220,24 @@ def generation(vault, worker, item):
 def acknowledge(spool, vault, key, worker, item):
     # Trusted local demonstration. An untrusted worker gets no vault mount or key.
     confirmed = decrypt(key, worker, item, generation(vault, worker, item))
+    remove_confirmed(spool, worker, hash_bytes(confirmed))
+
+
+def remove_confirmed(spool, worker, item):
     with database(spool, "pending") as db:
         row = db.execute("SELECT data FROM pending WHERE worker=? AND id=?", (worker, item)).fetchone()
-        if row is None:
-            return
-        if row[0] != confirmed:
+        if row is not None and hash_bytes(row[0]) != item:
             raise ValueError("receipt mismatch")
         db.execute("DELETE FROM pending WHERE worker=? AND id=?", (worker, item))
+
+
+def receipt(vault, key, signing_key, worker, item):
+    decrypt(key, worker, item, generation(vault, worker, item))
+    message = b"noah/received/v1:" + associated_data(worker, item)
+    return Ed25519PrivateKey.from_private_bytes(signing_key).sign(message)
+
+
+def accept_receipt(spool, public_key, worker, item, signature):
+    message = b"noah/received/v1:" + associated_data(worker, item)
+    Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+    remove_confirmed(spool, worker, item)
