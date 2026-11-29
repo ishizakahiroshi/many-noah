@@ -36,6 +36,25 @@ A local workerd drill used the Iris board implementation at `34e385f5`. Two inde
 
 An independent fixture paired Noah's approved issue read with a fixed controller-side `kinko run` operation using kinko `18e594b9`. A single synthetic provider value reached only the fixed child. Scope and replay failures skipped the provider. A provider failure suppressed the success reply. The worker received only the approved issue number and state. The fixture used a temporary encrypted vault and inspected its logs and databases for the synthetic values. Production provider bindings and authentication remain deployment work.
 
-## Build and distribution
+## Additional replacement trials
+
+Three further old/new Ubuntu pairs used synthetic tracked changes and explicitly selected new text files. A temporary Git index left the real index and unrelated staged changes intact. Each time the receiver retained an independent encrypted copy, the old VM was forcibly stopped, and a freshly booted VM verified a new checkout against the saved file and patch hashes. The clock started when the old process stopped and ended when the replacement reported these checks. Cached boot images and a local offline transport were available.
+
+| Receiver revision / scenario | Patch bytes | Checkpoint observation to loss | Loss to verified checkout | Edits after the saved checkpoint |
+|---|---:|---:|---:|---|
+| `690f99c` / small | 357 | 2.101 s | 152.121 s | None |
+| `690f99c` / before next checkpoint | 81,888 | 2.004 s | 99.308 s | One later new file missing, one later tracked edit rolled back |
+| `690f99c` / receiver unavailable, damaged copy rejected | 929,089 | 3.331 s | 97.864 s | None |
+| `6dda374` / receiver-owned quarantine | 2,687 | 1.985 s | 101.781 s | None |
+
+The three comparable trials had a median RTO of 99.308 s and a 54.257 s spread. The fourth trial exercised the new ingest path. The loss intervals describe these deliberately timed checkpoints. They do not establish a production backup schedule.
+
+A stopped receiver produced zero receipts during a 7.163 s outage. Its sender kept both new packets and rejected two unreceipted acknowledgements. After restart, signed acknowledgements and restored file hashes were verified in 3.030 s. A separate trial filled all eight spool slots, refused a ninth, then delivered all eight. After deliberately damaging the newest export, the operator restored an explicitly selected earlier generation and measured the resulting loss.
+
+A fresh Ubuntu guest with 1 GiB of configured RAM, no swap and no external NIC installed Codex 0.172.0, ran its version command unprivileged and reported ready on reapplication. This qualifies the memory-limited installation path. Real inference load, provider sign-in and cloud network latency remain unmeasured. Windows unit suites on Python 3.12 and 3.15 each passed 37 tests and skipped two POSIX-only tests. A separate Ubuntu guest exercised strict administrator umasks, protected cache permissions, public command traversal, and refusal to widen existing private directories.
+
+The new receiver passed independent restart, wrong-key, queue-capacity, concurrent promotion and authenticated duplicate-delivery checks. The real kinko CLI contract passed in an isolated environment pointing at the revised package. A rerun of the local Iris recovery returned the saved request, generation and lease in 3.875 s, rejected the superseded synthetic credential and old heartbeat, and allowed only the replacement's update.
+
+## Distribution inputs
 
 The Windows test environment used the locked cryptography 49.0.0, cffi 2.1.1 and pycparser 3.12. The installed wheel metadata declared Apache-2.0 OR BSD-3-Clause, MIT-0 and BSD-3-Clause respectively. The cryptography wheel included OpenSSL 4.0.1 and a software bill of materials for 39 Rust components. Review the exact wheel for each platform prior to redistribution. Git and gitleaks are operator-installed tools. The repository does not redistribute them or the vendor CLI. MIT is a candidate for the project's own license pending the owner's decision.
