@@ -33,6 +33,10 @@ class CapacityReached(ValueError):
     """Existing entries have to be retained until the operator can make room."""
 
 
+class ScannerRejected(ValueError):
+    """The trusted scanner matched the text. Keep the input for operator review."""
+
+
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch("[a-z][a-z0-9-]{0,47}", value):
         raise ValueError("invalid identifier")
@@ -132,8 +136,10 @@ def scan(text):
                                  "--no-banner", "--exit-code", "7"], input=text.encode(),
                                 cwd=isolated, env=env, timeout=30, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, check=False)
+    if result.returncode == 7:
+        raise ScannerRejected("checkpoint rejected by scanner")
     if result.returncode:
-        raise ValueError("checkpoint rejected by scanner" if result.returncode == 7 else "scanner failed")
+        raise ValueError("scanner failed")
 
 
 def open_store(path, mode):
@@ -255,6 +261,21 @@ def decrypt(key, worker, item, sealed):
 def receive(vault, key, worker, raw):
     doc = unpack(raw, worker)
     scan(doc["patch"])
+    return _seal(vault, key, worker, raw)
+
+
+def import_generation(vault, key, worker, item, sealed):
+    """Admit a generation that a receiver sealed under this key.
+
+    Only scanned checkpoints are ever sealed, and AES-GCM authenticates this one
+    as such, so it is not scanned again: newer scanner rules or an unavailable
+    scanner on the recovery machine must not block recovery. Review the restored
+    patch before applying it.
+    """
+    return _seal(vault, key, worker, decrypt(key, worker, item, sealed))
+
+
+def _seal(vault, key, worker, raw):
     item = hash_bytes(raw)
     with database(vault, "generations") as db:
         db.execute("CREATE TABLE IF NOT EXISTS vault_identity (id INTEGER PRIMARY KEY CHECK(id=1), proof BLOB NOT NULL)")

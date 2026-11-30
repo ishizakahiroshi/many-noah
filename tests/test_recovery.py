@@ -1,5 +1,7 @@
 import concurrent.futures
+import contextlib
 from contextlib import closing
+import io
 import json
 import os
 from pathlib import Path
@@ -13,10 +15,14 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from noah import recovery as r
 from noah import worker as w
+from noah.__main__ import main
 
 
 PATCH = "diff --git a/readme b/readme\n--- a/readme\n+++ b/readme\n@@ -1 +1 @@\n-hello\n+restored\n"
 BASE = "1" * 40
+FAILED = "operation failed; verify inputs, capacity, key and trusted scanner\n"
+# Assembled at run time so the source holds no token-shaped literal.
+SYNTHETIC_TOKEN = "gh" + "p_" + r.hash_bytes(b"synthetic scanner regression")[:36]
 
 
 class RecoveryTests(unittest.TestCase):
@@ -201,6 +207,93 @@ class RecoveryTests(unittest.TestCase):
             r.accept_receipt(self.spool, verifier, "worker-a", self.item, sig)
         with self.assertRaises(ValueError):
             r.pending(self.spool, "worker-a", self.item)
+
+
+class CommandTests(unittest.TestCase):
+    """The receiver CLI as an operator or adapter runs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.vault = self.root / "vault"
+        self.key = self.root / "key"
+        self.key.write_bytes(os.urandom(32))
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main([str(arg) for arg in args])
+        return code, out.getvalue(), err.getvalue()
+
+    def staged(self, raw):
+        item = r.hash_bytes(raw)
+        path = self.root / ("in-" + item[:12])
+        path.write_bytes(raw)
+        return item, path
+
+    def receive(self, raw, key=None):
+        item, path = self.staged(raw)
+        return self.cli("receive", self.vault, key or self.key, "worker-a", item, path)
+
+    def test_import_restores_a_sealed_generation_without_rescanning(self):
+        raw = r.packet("worker-a", "build", BASE, PATCH)
+        item = r.hash_bytes(raw)
+        self.assertEqual(self.receive(raw), (0, item + "\n", ""))
+        sealed = self.root / "offline.sealed"
+        self.assertEqual(self.cli("export", self.vault, "worker-a", item, sealed)[0], 0)
+        fresh = self.root / "replacement-vault"
+        # The recovery machine's scanner has newer rules that match, or is unavailable.
+        for scanner in (mock.patch.object(r, "scan", side_effect=ValueError("checkpoint rejected by scanner")),
+                        mock.patch.object(r.shutil, "which", return_value=None)):
+            with scanner:
+                self.assertEqual(self.cli("import", fresh, self.key, "worker-a", item, sealed), (0, item + "\n", ""))
+        restored = self.root / "restored"
+        self.assertEqual(self.cli("restore", fresh, self.key, "worker-a", item, restored)[0], 0)
+        self.assertEqual(restored.read_bytes(), raw)
+        # Authentication still gates the import.
+        damaged = self.root / "damaged.sealed"
+        data = sealed.read_bytes()
+        damaged.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        other = self.root / "other-vault"
+        self.assertEqual(self.cli("import", other, self.key, "worker-a", item, damaged), (5, "", FAILED))
+        self.assertEqual(self.cli("import", other, self.key, "worker-b", item, sealed), (5, "", FAILED))
+        self.assertFalse(other.exists())
+
+    def test_failure_reasons_have_distinct_exit_statuses(self):
+        leaked = r.packet("worker-a", "leak", BASE, PATCH.replace("+restored", "+" + SYNTHETIC_TOKEN))
+        self.assertEqual(self.receive(leaked), (3, "", FAILED))
+        item, path = self.staged(leaked)
+        quarantine = self.root / "quarantine"
+        self.assertEqual(self.cli("ingest", self.vault, self.key, quarantine, "worker-a", item, path), (3, "", FAILED))
+        self.assertFalse(self.vault.exists())
+        first = r.packet("worker-a", "build", BASE, PATCH)
+        self.assertEqual(self.receive(first)[0], 0)
+        with mock.patch.object(r, "MAX_GENERATIONS", 1):
+            self.assertEqual(self.receive(r.packet("worker-a", "second", BASE, PATCH)), (4, "", FAILED))
+        other_key = self.root / "other-key"
+        other_key.write_bytes(os.urandom(32))
+        self.assertEqual(self.receive(r.packet("worker-a", "third", BASE, PATCH), other_key), (5, "", FAILED))
+
+        holder = sqlite3.connect(self.vault, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        opened = r.open_store
+
+        def impatient(path, mode):
+            db = opened(path, mode)
+            db.execute("PRAGMA busy_timeout=50")
+            return db
+
+        with mock.patch.object(r, "open_store", impatient):
+            self.assertEqual(self.receive(r.packet("worker-a", "fourth", BASE, PATCH)), (6, "", FAILED))
+        holder.rollback()
+
+        # Other store errors and unknown inputs keep the generic status.
+        first_item = r.hash_bytes(first)
+        self.assertEqual(self.cli("restore", self.root / "missing", self.key, "worker-a", first_item,
+                                  self.root / "out")[:2], (1, ""))
+        self.assertEqual(self.cli("export", self.vault, "worker-a", "0" * 64, self.root / "none")[:2], (1, ""))
 
 
 class WorkerTests(unittest.TestCase):

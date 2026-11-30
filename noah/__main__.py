@@ -9,6 +9,26 @@ from . import recovery as r
 from . import worker as w
 from .adapters import FixtureGateway
 
+# The failure message stays one fixed sentence so that no worker-supplied value
+# reaches logs. The exit status carries the reason. argparse uses 2.
+FAILED, SCANNER_REJECTED, CAPACITY_REACHED, KEY_OR_DATA_MISMATCH, STORE_BUSY = 1, 3, 4, 5, 6
+SQLITE_BUSY, SQLITE_LOCKED = 5, 6  # SQLite primary result codes
+
+
+def failure_status(command, error):
+    if command == "gateway-read":
+        return FAILED
+    if isinstance(error, r.ScannerRejected):
+        return SCANNER_REJECTED
+    if isinstance(error, r.CapacityReached):
+        return CAPACITY_REACHED
+    if isinstance(error, InvalidTag):
+        return KEY_OR_DATA_MISMATCH
+    code = getattr(error, "sqlite_errorcode", None)  # extended result code, Python 3.11+
+    if isinstance(error, r.sqlite3.OperationalError) and code is not None and (code & 0xFF) in (SQLITE_BUSY, SQLITE_LOCKED):
+        return STORE_BUSY
+    return FAILED
+
 
 def unique_fields(pairs):
     fields = dict(pairs)
@@ -75,9 +95,8 @@ def main(argv=None):
         elif a.cmd == "export":
             r.publish_file(a.out, r.generation(a.vault, a.worker, a.item))
         elif a.cmd == "import":
-            key = r.bounded_read(a.key, 32)
-            raw = r.decrypt(key, a.worker, a.item, r.bounded_read(a.input, r.MAX_PACKET + 28))
-            print(r.receive(a.vault, key, a.worker, raw))
+            sealed = r.bounded_read(a.input, r.MAX_PACKET + 28)
+            print(r.import_generation(a.vault, r.bounded_read(a.key, 32), a.worker, a.item, sealed))
         elif a.cmd == "restore":
             raw = r.decrypt(r.bounded_read(a.key, 32), a.worker, a.item, r.generation(a.vault, a.worker, a.item))
             r.publish_file(a.out, raw)
@@ -98,9 +117,9 @@ def main(argv=None):
             reply = FixtureGateway(a.database, create=False).read(a.worker, envelope["ticket"], envelope["request"])
             print(json.dumps(reply))
     except (OSError, ValueError, TypeError, KeyError, RecursionError, r.sqlite3.Error,
-            r.subprocess.TimeoutExpired, InvalidSignature, InvalidTag):
+            r.subprocess.TimeoutExpired, InvalidSignature, InvalidTag) as error:
         print("operation failed; verify inputs, capacity, key and trusted scanner", file=sys.stderr)
-        return 1
+        return failure_status(a.cmd, error)
     return 0
 
 
