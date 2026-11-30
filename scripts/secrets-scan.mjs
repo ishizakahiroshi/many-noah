@@ -254,7 +254,8 @@ function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACM']);
+        // R (改名) と T (型の変更) も commit される中身なので含める。
+        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT']);
       case 'files-from-diff':
         return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
       case 'all-tracked':
@@ -334,21 +335,59 @@ function matchesNeedle(line, needle) {
   }
 }
 
-function scanFile(path, needleMap, structuralPatterns) {
-  if (!existsSync(path)) return [];
-  let stat;
-  try { stat = statSync(path); } catch { return []; }
-  if (!stat.isFile()) return [];
-  if (stat.size > MAX_FILE_SIZE) {
-    // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
-    // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
-    // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
-    console.error(`WARN: skipped ${path} (${stat.size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
-    return [];
-  }
+function warnTooLarge(path, size) {
+  // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
+  // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
+  // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
+  console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+}
 
-  let content;
-  try { content = readFileSync(path, 'utf8'); } catch { return []; }
+function readWorkingFile(path) {
+  if (!existsSync(path)) return null;
+  let stat;
+  try { stat = statSync(path); } catch { return null; }
+  if (!stat.isFile()) return null;
+  if (stat.size > MAX_FILE_SIZE) {
+    warnTooLarge(path, stat.size);
+    return null;
+  }
+  try { return readFileSync(path, 'utf8'); } catch { return null; }
+}
+
+// --staged は commit される中身（index の blob）を読む。作業ツリーを読むと、stage した後に
+// 作業ツリーだけ直したファイル・一部だけ stage したファイル・stage した後に作業ツリーから
+// 消したファイルで、commit される漏洩を見逃す。
+function stagedReader() {
+  const index = new Map();
+  for (const entry of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'])) {
+    const tab = entry.indexOf('\t');
+    const [mode, oid, stage] = entry.slice(0, tab).split(' ');
+    if (stage === '0') index.set(entry.slice(tab + 1), { mode, oid });
+  }
+  return (path) => {
+    const entry = index.get(path);
+    if (!entry) {
+      console.error(`ERROR: staged path is missing from the index: ${path}`);
+      process.exit(2);
+    }
+    if (entry.mode === '160000') return null; // submodule: no blob in this repository
+    try {
+      const size = Number(execFileSync('git', ['cat-file', '-s', entry.oid], { encoding: 'utf8' }).trim());
+      if (size > MAX_FILE_SIZE) {
+        warnTooLarge(path, size);
+        return null;
+      }
+      return execFileSync('git', ['cat-file', 'blob', entry.oid], { encoding: 'utf8', maxBuffer: MAX_FILE_SIZE + 1 });
+    } catch (e) {
+      console.error(`ERROR: cannot read the staged blob of ${path}: ${e.message}`);
+      process.exit(2);
+    }
+  };
+}
+
+function scanFile(path, needleMap, structuralPatterns, read = readWorkingFile) {
+  const content = read(path);
+  if (content === null) return [];
 
   const hits = [];
   const lines = content.split('\n');
@@ -518,10 +557,11 @@ function main() {
 
   const allFiles = getFilesByMode(args.mode);
   const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
+  const read = args.mode === 'staged' ? stagedReader() : readWorkingFile;
 
   const allHits = [];
   for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns);
+    const hits = scanFile(file, needleMap, structuralPatterns, read);
     allHits.push(...hits);
   }
 
