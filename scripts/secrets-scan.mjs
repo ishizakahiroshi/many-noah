@@ -250,16 +250,34 @@ function gitList(args) {
     .split('\0').filter(Boolean);
 }
 
+// --staged は commit される中身（index の blob）を読む。作業ツリーを読むと、stage した後に
+// 作業ツリーだけ直したファイル・一部だけ stage したファイル・stage した後に作業ツリーから
+// 消したファイルで、commit される漏洩を見逃す。R (改名) と T (型の変更) も commit される中身。
+// path と blob の oid は同じ raw の行から取る（名前で引き直すと、UTF-8 でない名前が同じ文字列に
+// 化けて取り違える）。replace ref で別の中身にすり替わらないよう --no-replace-objects を付ける。
+const STAGED_GIT = ['--no-replace-objects'];
+
+function stagedEntries() {
+  const fields = gitList([...STAGED_GIT, 'diff', '--cached', '--raw', '-z', '--no-abbrev', '--diff-filter=ACMRT']);
+  const entries = [];
+  for (let i = 0; i < fields.length;) {
+    // ":<old mode> <new mode> <old oid> <new oid> <status>" の後に path（R・C は元と先の 2 つ）
+    const [, mode, , oid, status] = fields[i++].slice(1).split(' ');
+    if (status[0] === 'R' || status[0] === 'C') i++;
+    entries.push({ path: fields[i++], mode, oid });
+  }
+  return entries;
+}
+
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        // R (改名) と T (型の変更) も commit される中身なので含める。
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT']);
+        return stagedEntries();
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']).map(path => ({ path }));
       case 'all-tracked':
-        return gitList(['ls-files', '-z']);
+        return gitList(['ls-files', '-z']).map(path => ({ path }));
       case 'packaged':
         console.error('ERROR: --packaged mode not yet implemented (TODO: read npm pack output for layer 4)');
         process.exit(2);
@@ -354,39 +372,41 @@ function readWorkingFile(path) {
   try { return readFileSync(path, 'utf8'); } catch { return null; }
 }
 
-// --staged は commit される中身（index の blob）を読む。作業ツリーを読むと、stage した後に
-// 作業ツリーだけ直したファイル・一部だけ stage したファイル・stage した後に作業ツリーから
-// 消したファイルで、commit される漏洩を見逃す。
-function stagedReader() {
-  const index = new Map();
-  for (const entry of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'])) {
-    const tab = entry.indexOf('\t');
-    const [mode, oid, stage] = entry.slice(0, tab).split(' ');
-    if (stage === '0') index.set(entry.slice(tab + 1), { mode, oid });
+// staged の blob をまとめて読む。git の起動は件数によらず 2 回（大きさの確認と中身）。
+// 1 件ずつ起動すると、大きい commit で hook が数十秒かかる。
+function readStagedBlobs(entries) {
+  const contents = entries.map(() => null);
+  const blobs = entries.map((entry, index) => ({ ...entry, index })).filter(e => e.mode !== '160000'); // submodule
+  if (blobs.length === 0) return contents;
+  const batch = (option, wanted, extra) => execFileSync('git', [...STAGED_GIT, 'cat-file', option],
+    { input: wanted.map(e => e.oid).join('\n') + '\n', maxBuffer: extra + wanted.length * 160 });
+  try {
+    const sizes = batch('--batch-check', blobs, 1024).toString('latin1').split('\n');
+    const wanted = [];
+    blobs.forEach((entry, k) => {
+      const [oid, type, size] = sizes[k].split(' ');
+      if (oid !== entry.oid || type !== 'blob') throw new Error(`not a blob: ${entry.path}`);
+      if (Number(size) > MAX_FILE_SIZE) warnTooLarge(entry.path, Number(size));
+      else wanted.push({ ...entry, size: Number(size) });
+    });
+    if (wanted.length === 0) return contents;
+    const out = batch('--batch', wanted, wanted.reduce((n, e) => n + e.size, 1024));
+    let pos = 0;
+    for (const entry of wanted) {
+      const end = out.indexOf(0x0a, pos);
+      const [oid, type, size] = out.toString('latin1', pos, end).split(' ');
+      if (oid !== entry.oid || type !== 'blob' || Number(size) !== entry.size) throw new Error(`unexpected object: ${entry.path}`);
+      contents[entry.index] = out.toString('utf8', end + 1, end + 1 + entry.size);
+      pos = end + 1 + entry.size + 1;
+    }
+  } catch (e) {
+    console.error(`ERROR: cannot read the staged blobs: ${e.message}`);
+    process.exit(2);
   }
-  return (path) => {
-    const entry = index.get(path);
-    if (!entry) {
-      console.error(`ERROR: staged path is missing from the index: ${path}`);
-      process.exit(2);
-    }
-    if (entry.mode === '160000') return null; // submodule: no blob in this repository
-    try {
-      const size = Number(execFileSync('git', ['cat-file', '-s', entry.oid], { encoding: 'utf8' }).trim());
-      if (size > MAX_FILE_SIZE) {
-        warnTooLarge(path, size);
-        return null;
-      }
-      return execFileSync('git', ['cat-file', 'blob', entry.oid], { encoding: 'utf8', maxBuffer: MAX_FILE_SIZE + 1 });
-    } catch (e) {
-      console.error(`ERROR: cannot read the staged blob of ${path}: ${e.message}`);
-      process.exit(2);
-    }
-  };
+  return contents;
 }
 
-function scanFile(path, needleMap, structuralPatterns, read = readWorkingFile) {
-  const content = read(path);
+function scanFile(path, content, needleMap, structuralPatterns) {
   if (content === null) return [];
 
   const hits = [];
@@ -556,14 +576,14 @@ function main() {
   const structuralPatterns = getStructuralPatterns();
 
   const allFiles = getFilesByMode(args.mode);
-  const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
-  const read = args.mode === 'staged' ? stagedReader() : readWorkingFile;
+  const filesToScan = allFiles.filter(({ path: f }) => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
+  const staged = args.mode === 'staged' ? readStagedBlobs(filesToScan) : null;
 
   const allHits = [];
-  for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns, read);
-    allHits.push(...hits);
-  }
+  filesToScan.forEach(({ path }, i) => {
+    const content = staged ? staged[i] : readWorkingFile(path);
+    allHits.push(...scanFile(path, content, needleMap, structuralPatterns));
+  });
 
   for (const w of warnings) console.error(w);
 

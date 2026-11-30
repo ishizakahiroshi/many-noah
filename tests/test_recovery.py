@@ -258,7 +258,23 @@ class CommandTests(unittest.TestCase):
         other = self.root / "other-vault"
         self.assertEqual(self.cli("import", other, self.key, "worker-a", item, damaged), (5, "", FAILED))
         self.assertEqual(self.cli("import", other, self.key, "worker-b", item, sealed), (5, "", FAILED))
+        for length in (0, 10, 27):
+            damaged.unlink()
+            damaged.write_bytes(data[:length])
+            self.assertEqual(self.cli("import", other, self.key, "worker-a", item, damaged), (5, "", FAILED))
         self.assertFalse(other.exists())
+
+    def test_import_still_checks_paths_of_generations_sealed_before_that_check(self):
+        old = r.packet("worker-a", "old", BASE, PATCH.replace("readme", "git~1/config"))
+        item = r.hash_bytes(old)
+        key = self.key.read_bytes()
+        r._seal(self.vault, key, "worker-a", old)  # as an earlier receiver without the path check stored it
+        sealed = self.root / "old.sealed"
+        self.assertEqual(self.cli("export", self.vault, "worker-a", item, sealed)[0], 0)
+        fresh = self.root / "replacement-vault"
+        with mock.patch.object(r.shutil, "which", return_value=None):
+            self.assertEqual(self.cli("import", fresh, self.key, "worker-a", item, sealed), (1, "", FAILED))
+        self.assertFalse(fresh.exists())
 
     def test_failure_reasons_have_distinct_exit_statuses(self):
         leaked = r.packet("worker-a", "leak", BASE, PATCH.replace("+restored", "+" + SYNTHETIC_TOKEN))

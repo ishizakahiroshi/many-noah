@@ -19,6 +19,7 @@ except ImportError:  # Python 3.11 and 3.12
     def windows_reserved(name):
         return PureWindowsPath(name).is_reserved()
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -251,7 +252,10 @@ def associated_data(worker, item):
 
 
 def decrypt(key, worker, item, sealed):
-    data = key_cipher(key).decrypt(sealed[:12], sealed[12:], associated_data(worker, item))
+    cipher = key_cipher(key)
+    if len(sealed) < 12 + 16:  # shorter than nonce and tag: truncated data fails authentication
+        raise InvalidTag
+    data = cipher.decrypt(sealed[:12], sealed[12:], associated_data(worker, item))
     if hash_bytes(data) != item:
         raise ValueError("digest mismatch")
     unpack(data, worker)
@@ -268,11 +272,15 @@ def import_generation(vault, key, worker, item, sealed):
     """Admit a generation that a receiver sealed under this key.
 
     Only scanned checkpoints are ever sealed, and AES-GCM authenticates this one
-    as such, so it is not scanned again: newer scanner rules or an unavailable
-    scanner on the recovery machine must not block recovery. Review the restored
-    patch before applying it.
+    as such, so it is not scanned for secrets again: newer scanner rules or an
+    unavailable scanner on the recovery machine must not block recovery. The Git
+    path and mode check still runs; it needs only Git. Review the restored patch
+    before applying it.
     """
-    return _seal(vault, key, worker, decrypt(key, worker, item, sealed))
+    raw = decrypt(key, worker, item, sealed)
+    with tempfile.TemporaryDirectory() as isolated:
+        check_patch_paths(unpack(raw, worker)["patch"], isolated)
+    return _seal(vault, key, worker, raw)
 
 
 def _seal(vault, key, worker, raw):

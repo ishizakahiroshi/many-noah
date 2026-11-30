@@ -31,12 +31,15 @@ class StagedScanTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-q", "-m", "fixture")
 
-    def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True, timeout=30)
+    def git(self, *args, stdin=None):
+        return subprocess.run(["git", *args], cwd=self.repo, env=self.env, input=stdin, check=True,
+                              capture_output=True, timeout=30).stdout
 
     def scan(self):
-        return subprocess.run(["node", "scripts/secrets-scan.mjs", "--staged", "--block"], cwd=self.repo,
-                              env=self.env, capture_output=True, timeout=60).returncode
+        result = subprocess.run(["node", "scripts/secrets-scan.mjs", "--staged", "--block"], cwd=self.repo,
+                                env=self.env, capture_output=True, timeout=60)
+        self.stderr = result.stderr.decode("utf-8", "replace")
+        return result.returncode
 
     def test_staged_content_is_scanned_even_when_the_working_copy_differs(self):
         self.notes.write_text(f"host {PRIVATE}\n")
@@ -58,6 +61,34 @@ class StagedScanTests(unittest.TestCase):
         moved.write_text(moved.read_text() + f"host {PRIVATE}\n")
         self.git("add", "moved.txt")
         self.assertEqual(self.scan(), 1)
+
+    def test_replace_refs_do_not_hide_staged_content(self):
+        self.notes.write_text(f"host {PRIVATE}\n")
+        self.git("add", "notes.txt")
+        leaked = self.git("rev-parse", ":notes.txt").decode().strip()
+        clean = self.git("rev-parse", "HEAD:notes.txt").decode().strip()
+        self.git("replace", leaked, clean)
+        self.assertEqual(self.scan(), 1)
+
+    def test_names_that_are_not_utf8_are_each_scanned(self):
+        leaked = self.git("hash-object", "-w", "--stdin", stdin=f"host {PRIVATE}\n".encode()).decode().strip()
+        clean = self.git("hash-object", "-w", "--stdin", stdin=b"clean\n").decode().strip()
+        entries = b"".join(b"100644 " + oid.encode() + b"\t" + name + b"\0"
+                           for oid, name in ((leaked, b"x\xfe.txt"), (clean, b"x\xff.txt")))
+        self.git("update-index", "-z", "--index-info", stdin=entries)
+        self.assertEqual(self.scan(), 1)
+
+    def test_many_staged_files_keep_their_own_content(self):
+        for n in range(150):
+            (self.repo / f"many-{n:03}.txt").write_text(f"file {n}\n" * (n + 1))
+        self.git("add", ".")
+        self.assertEqual(self.scan(), 0)
+        (self.repo / "many-077.txt").write_text(f"file 77\nhost {PRIVATE}\n")
+        self.git("add", ".")
+        self.assertEqual(self.scan(), 1)
+        self.assertIn("many-077.txt", self.stderr)
+        self.assertNotIn("many-076.txt", self.stderr)
+        self.assertNotIn("many-078.txt", self.stderr)
 
 
 if __name__ == "__main__":
