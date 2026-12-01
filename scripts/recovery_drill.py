@@ -18,7 +18,7 @@ def run(argv, cwd, **kw):
 
 
 def cli(*args):
-    return run([sys.executable, "-m", "noah", *map(str, args)], PROJECT).decode().strip()
+    return run([sys.executable, "-m", "many_noah", *map(str, args)], PROJECT).decode().strip()
 
 
 def drill(root):

@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from noah.adapters import FixtureGateway, ISSUE_READ, Refused, iris_progress
+from many_noah.adapters import FixtureGateway, ISSUE_READ, Refused, iris_progress
 
 
 class AdapterTests(unittest.TestCase):
@@ -106,7 +106,7 @@ class AdapterTests(unittest.TestCase):
     def test_stdio_read_returns_only_authorized_fields(self):
         gateway = FixtureGateway(self.database)
         ticket = gateway.issue(self.worker, 7)
-        command = [sys.executable, "-m", "noah", "gateway-read", str(self.database), self.worker]
+        command = [sys.executable, "-m", "many_noah", "gateway-read", str(self.database), self.worker]
         payload = json.dumps({"ticket": ticket, "request": self.request})
         first = subprocess.run(command, input=payload, text=True, capture_output=True, timeout=10, check=True)
         self.assertEqual(json.loads(first.stdout), {"number": 7, "state": "open"})

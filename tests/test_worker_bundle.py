@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from noah import worker as w
+from many_noah import worker as w
 
 
 class WorkerBundleTests(unittest.TestCase):
@@ -183,7 +183,7 @@ class WorkerBundleTests(unittest.TestCase):
 
     def test_parallel_processes_leave_one_whole_configuration(self):
         command = (
-            "import json,sys; from pathlib import Path; from noah import worker as w; "
+            "import json,sys; from pathlib import Path; from many_noah import worker as w; "
             "w.reconcile(json.loads(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),apply=True)"
         )
         configs = []

@@ -5,8 +5,8 @@ Many Noah preserves a worker definition and a reviewable Git checkpoint so an op
 Use Python 3.11+, Git and gitleaks. Install the pinned Python dependencies with `uv sync --locked` and activate that environment, or prefix the commands below with `uv run --locked`.
 
 ```sh
-python -m noah --help
-python -m noah render examples/worker.json
+python -m many_noah --help
+python -m many_noah render examples/worker.json
 python -m unittest discover -s tests
 python scripts/recovery_drill.py
 ```

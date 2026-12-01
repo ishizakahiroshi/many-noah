@@ -13,9 +13,9 @@ from unittest import mock
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from noah import recovery as r
-from noah import worker as w
-from noah.__main__ import main
+from many_noah import recovery as r
+from many_noah import worker as w
+from many_noah.__main__ import main
 
 
 PATCH = "diff --git a/readme b/readme\n--- a/readme\n+++ b/readme\n@@ -1 +1 @@\n-hello\n+restored\n"
