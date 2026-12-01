@@ -57,4 +57,4 @@ The new receiver passed independent restart, wrong-key, queue-capacity, concurre
 
 ## Distribution inputs
 
-The Windows test environment used the locked cryptography 49.0.0, cffi 2.1.1 and pycparser 3.12. The installed wheel metadata declared Apache-2.0 OR BSD-3-Clause, MIT-0 and BSD-3-Clause respectively. The cryptography wheel included OpenSSL 4.0.1 and a software bill of materials for 39 Rust components. Review the exact wheel for each platform prior to redistribution. Git and gitleaks are operator-installed tools. The repository does not redistribute them or the vendor CLI. MIT is a candidate for the project's own license pending the owner's decision.
+The Windows test environment used the locked cryptography 49.0.0, cffi 2.1.1 and pycparser 3.12. The installed wheel metadata declared Apache-2.0 OR BSD-3-Clause, MIT-0 and BSD-3-Clause respectively. The cryptography wheel included OpenSSL 4.0.1 and a software bill of materials for 39 Rust components. Review the exact wheel for each platform prior to redistribution. Git and gitleaks are operator-installed tools. The repository does not redistribute them or the vendor CLI. The project's own license is MIT.
