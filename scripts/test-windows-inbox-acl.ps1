@@ -5,11 +5,15 @@ Checks synthetic share and NTFS descriptors in memory with Windows Authz.
 Run from PowerShell on Windows. There are no accounts, group lookups, shares,
 files, permission edits or network connections associated with the descriptors.
 The share grants its worker Change. The NTFS directory grants that worker add
-file and traverse on that directory only. Received files and the generation
-directory are separate, receiver-owned protected descriptors. A newly uploaded
-file with a creator-owned descriptor or an outstanding writer handle is still
-untrusted. Promote a separately validated, receiver-created copy to the vault.
-Live SMB negotiation, inherited ACLs on a deployed filesystem, token groups,
+file and traverse on that directory only. Its inheritable entries give each
+upload the receiver's full control and an OWNER RIGHTS entry, so the uploading
+worker owns the file but cannot reopen it to read, replace, rename, delete or
+change its ACL. Without inheritable entries, NTFS gives an upload the
+uploader's default descriptor: the worker keeps full control and the receiver
+cannot read it without elevation. Received files and the generation directory
+are separate, receiver-owned protected descriptors. An upload with an
+outstanding writer handle is still untrusted. Promote a separately validated,
+receiver-created copy to the vault. Live SMB negotiation, token groups,
 privileges, and the authentication of a remote client require deployment tests.
 #>
 [CmdletBinding()]
@@ -135,6 +139,32 @@ foreach ($target in $workers) {
     }
     foreach ($sd in @($share, $directory)) {
         Assert-Decision "receiver administers $target" (Test-Right receiver $sd 0x1f01ff) $true
+    }
+}
+function Get-AceKeys([System.Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$FileInheritance) {
+    $inherit = [System.Security.AccessControl.AceFlags]::ObjectInherit
+    $inherited = [System.Security.AccessControl.AceFlags]::Inherited
+    @($Descriptor.DiscretionaryAcl | ForEach-Object {
+        if ($_.AceType -ne 'AccessAllowed') { throw 'Only allow ACEs are expected.' }
+        if ($FileInheritance -and -not ($_.AceFlags -band $inherit)) { return }
+        if (-not $FileInheritance -and $_.AceFlags -ne $inherited) { throw 'Upload ACEs must all be inherited.' }
+        "$($_.SecurityIdentifier),$($_.AccessMask)"
+    }) | Sort-Object
+}
+$uploadRights = $protectedRights + @{ readControl = 0x20000 }
+foreach ($target in $workers) {
+    $directory = [System.Security.AccessControl.RawSecurityDescriptor]::new((Get-Descriptor worker_directory $target), 0)
+    $uploadBytes = Get-Descriptor worker_upload $target
+    $upload = [System.Security.AccessControl.RawSecurityDescriptor]::new($uploadBytes, 0)
+    # The upload descriptor is what NTFS derives for a new file from the directory's inheritable entries.
+    $derived = ((Get-AceKeys $directory -FileInheritance) -join ';') -eq ((Get-AceKeys $upload) -join ';')
+    Assert-Decision "$target upload inherits the directory entries" $derived $true
+    Assert-Decision "$target upload owned by its worker" ($upload.Owner.Value -eq $fixture.principals[$target]) $true
+    foreach ($right in $uploadRights.GetEnumerator()) {
+        foreach ($actor in $workers) {
+            Assert-Decision "$actor $target upload $($right.Key)" (Test-Right $actor $uploadBytes $right.Value) $false
+        }
+        Assert-Decision "receiver $target upload $($right.Key)" (Test-Right receiver $uploadBytes $right.Value) $true
     }
 }
 foreach ($resource in 'receiver_file', 'vault_directory') {
