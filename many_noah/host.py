@@ -72,14 +72,15 @@ MAX_REPOS = 64
 # Credential stores are never copied. A tree that contains one must exclude it
 # explicitly, so the omission is visible in the host definition.
 _CREDENTIAL_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store",
-                    ".cloudflared", ".pki", "keyrings", ".tailscale"}
+                    ".cloudflared", ".pki", "keyrings", ".tailscale", "wireguard", "system-connections"}
 _CREDENTIAL_PAIRS = {(".config", "gcloud"), (".config", "gh"), (".config", "rclone"), (".config", "kinko"),
                      ("lib", "tailscale"), (".config", "op"), (".config", "hub")}
 _CREDENTIAL_NAMES = {".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc", ".env", ".credentials.json",
-                     "credentials", "credentials.json", "auth.json", "oauth_creds.json", "rclone.conf",
-                     "shadow", "gshadow", "master.key", "known_hosts", "authorized_keys"}
+                     "auth.json", "oauth_creds.json", "rclone.conf", "shadow", "gshadow", "master.key",
+                     "known_hosts", "authorized_keys", ".pgpass", ".vault-token", ".s3cfg", ".dockercfg"}
 _CREDENTIAL_GLOBS = (".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.jks", "*.keystore",
-                     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*.agekey", "*.sign", "ssh_host_*")
+                     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*.agekey", "*.sign", "ssh_host_*",
+                     "credentials*", "*.nmconnection")
 _MARKERS = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AGE-SECRET-KEY-1[0-9A-Z]{20}|PuTTY-User-Key-File-")
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,47}")
 
@@ -124,6 +125,10 @@ def relpath(text):
     """A portable repository- or root-relative POSIX path."""
     if not isinstance(text, str) or not 0 < len(text) <= 1024 or "\\" in text or text.startswith("/"):
         raise BoundaryRefused("expected a relative POSIX path")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BoundaryRefused("expected a UTF-8 path") from None
     parts = text.split("/")
     for part in parts:
         if (part in ("", ".", "..") or part.endswith((".", " ")) or part.casefold() == ".git"
@@ -212,25 +217,59 @@ def parse_hostdef(doc):
 # Safe reading beneath a root -------------------------------------------------------------
 
 _POSIX_FDS = os.name != "nt" and os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _reparse(info):
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _open_absolute(path):
+    """Open a directory from the filesystem root one component at a time, never through a link."""
+    path = Path(path)
+    if _POSIX_FDS:
+        fd = os.open("/", _DIR_FLAGS)
+        try:
+            for part in path.parts[1:]:
+                nxt = _no_links(os.open, part, _DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current = current / part
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _reparse(info) or stat.S_ISLNK(info.st_mode):
+            raise BoundaryRefused("link or non-directory in a selected path")
+    return None
 
 
 class _Root:
-    """Opens paths beneath a root without following links in any component."""
+    """Opens paths beneath a root without following links in any component, including the root's own path."""
 
     def __init__(self, path):
         self.path = Path(path)
-        info = self.path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        self.fd = _open_absolute(self.path)
+        info = os.fstat(self.fd) if self.fd is not None else self.path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
             raise BoundaryRefused("root is not a plain directory")
         self.uid = info.st_uid
 
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
     @contextlib.contextmanager
     def _dir(self, parts):
-        if _POSIX_FDS:
-            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if self.fd is not None:
+            fd = os.dup(self.fd)
             try:
                 for part in parts:
-                    nxt = _no_links(os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    nxt = _no_links(os.open, part, _DIR_FLAGS, dir_fd=fd)
                     os.close(fd)
                     fd = nxt
                 yield fd
@@ -241,20 +280,31 @@ class _Root:
             for part in parts:
                 current = current / part
                 info = current.lstat()
-                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if not stat.S_ISDIR(info.st_mode) or _reparse(info):
                     raise BoundaryRefused("path component is not a plain directory")
             yield current
+
+    def is_link(self, parts):
+        with self._dir(parts[:-1]) as parent:
+            try:
+                if self.fd is not None:
+                    info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                else:
+                    info = (parent / parts[-1]).lstat()
+            except FileNotFoundError:
+                return False
+        return stat.S_ISLNK(info.st_mode) or _reparse(info)
 
     def read(self, parts, limit, sink):
         """Copy one regular file into sink. Returns (sha256, size, mode)."""
         with self._dir(parts[:-1]) as parent:
-            if _POSIX_FDS:
+            if self.fd is not None:
                 parent_info = os.fstat(parent)
                 fd = _no_links(os.open, parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             else:
                 target = parent / parts[-1]
                 before = target.lstat()
-                if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if not stat.S_ISREG(before.st_mode) or _reparse(before):
                     raise BoundaryRefused("expected a regular file")
                 parent_info = parent.lstat()
                 fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
@@ -319,14 +369,12 @@ def _no_links(opener, *args, **kwargs):
 # Git (run as the owner of the working copy, never with its hooks or helpers) -------------
 
 _GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false",
-             "-c", "core.untrackedCache=false"]
+             "-c", "core.untrackedCache=false", "-c", "core.autocrlf=false", "-c", "log.showSignature=false"]
+GIT_DEADLINE = 600
 
 
-def _owner_kwargs(path):
-    if os.name == "nt" or os.geteuid() != 0:
-        return {}
-    info = Path(path).lstat()
-    if info.st_uid == 0:
+def _owner_kwargs(info):
+    if os.name == "nt" or os.geteuid() != 0 or info.st_uid == 0:
         return {}
     import pwd
     record = pwd.getpwuid(info.st_uid)
@@ -335,15 +383,30 @@ def _owner_kwargs(path):
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}}
 
 
-def _git(repo, args, *, limit=4 * MIB, sink=None, check=True):
-    kwargs = _owner_kwargs(repo)
-    env = kwargs.pop("env", None)
-    if env is None:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
-    command = ["git", *_GIT_SAFE, "-C", str(repo), *args]
+def _git(repo, args, *, limit=4 * MIB, sink=None, check=True, fd=None, deadline=GIT_DEADLINE):
+    """Run git with bounded output and a wall-clock deadline.
+
+    With `fd` (an open working-copy directory), git starts in that exact
+    directory through /proc/self/fd, runs as its owner and uses only its .git,
+    so no link in the path can redirect it.
+    """
+    import threading
+    if fd is not None:
+        kwargs = _owner_kwargs(os.fstat(fd))
+        env = kwargs.pop("env", None) or {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                                          "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+        env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
+        kwargs.update(cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,))
+        command = ["git", *_GIT_SAFE, *args]
+    else:
+        kwargs = {}
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+               "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+        command = ["git", *_GIT_SAFE, "-C", str(repo), *args]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                           env=env, **kwargs) as proc:
+        timer = threading.Timer(deadline, proc.kill)
+        timer.start()
         size = 0
         collected = [] if sink is None else None
         try:
@@ -353,14 +416,17 @@ def _git(repo, args, *, limit=4 * MIB, sink=None, check=True):
                     proc.kill()
                     raise CapacityReached("git output exceeds the snapshot limit")
                 (sink.write if sink is not None else collected.append)(chunk)
-            code = proc.wait(timeout=300)
+            code = proc.wait(timeout=deadline)
         except BaseException:
             proc.kill()
             raise
+        finally:
+            timer.cancel()
+    if code < 0:
+        raise ValueError("git command was stopped at its deadline")
     if check and code:
         raise ValueError("git command failed")
     return (b"".join(collected) if collected is not None else size), code
-
 
 _USERINFO = re.compile(r"^(?P<scheme>[a-z][a-z0-9+.-]*://)(?P<user>[^@/]*)@(?P<rest>.*)$", re.IGNORECASE)
 
@@ -432,8 +498,9 @@ class _Collector:
         self.limits = definition["limits"]
         self.total = 0
         self.count = 0
+        self.scan_bytes = 0
         self.files = []
-        self.skipped = {"links": 0, "special": 0, "excluded": 0, "git": 0}
+        self.skipped = {"links": 0, "special": 0, "excluded": 0, "git": 0, "unportable": 0}
         self.roots = {}
         self.warnings = []
 
@@ -441,6 +508,10 @@ class _Collector:
         if name not in self.roots:
             self.roots[name] = _Root(self.d["roots"][name])
         return self.roots[name]
+
+    def close(self):
+        for root in self.roots.values():
+            root.close()
 
     def check(self, name, parts):
         rule = credential_rule(parts)
@@ -454,6 +525,11 @@ class _Collector:
         self.count += 1
         if self.count > self.limits["max_files"] or self.total > self.limits["max_total_bytes"]:
             raise CapacityReached("selection exceeds the snapshot limits")
+
+    def account_scan(self, size):
+        self.scan_bytes += size
+        if self.scan_bytes > self.limits["max_total_bytes"]:
+            raise CapacityReached("changed files exceed the snapshot limits")
 
     def copy(self, name, parts, destination):
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -483,99 +559,148 @@ class _Collector:
             elif kind != "file":
                 self.skipped["links" if kind == "link" else "special"] += 1
             else:
-                relpath("/".join(child))
+                try:
+                    relpath("/".join(child))
+                except BoundaryRefused:
+                    self.skipped["unportable"] += 1  # a name that cannot be restored everywhere
+                    continue
                 self.add_file(name, child)
+
+
+def _decoded(raw):
+    try:
+        return relpath(raw.decode("utf-8"))
+    except (UnicodeDecodeError, BoundaryRefused):
+        return None
 
 
 def _repo_state(collector, index, name, parts, scan_extra):
     root = collector.root(name)
-    repo = root.path.joinpath(*parts)
     collector.check(name, parts)
-    _Root(repo)  # the working copy itself must not be a link
-    if not (repo / ".git").exists():
-        raise ValueError("selected repository has no .git entry")
-    out = collector.payload / "repos" / str(index)
-    _private_dir(out)
-    head = _git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])[0].decode().strip()
-    branch_raw, code = _git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
-    branch = branch_raw.decode().strip() if code == 0 else None
-    upstream = None
-    if branch:
-        ref_raw, code = _git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], check=False)
-        if code == 0:
-            ref = ref_raw.decode().strip()
-            remote_name = ref.split("/", 1)[0]
-            url_raw, code = _git(repo, ["remote", "get-url", remote_name], check=False)
-            url, removed = sanitize_remote(url_raw.decode().strip()) if code == 0 else (None, False)
-            sha = _git(repo, ["rev-parse", "--verify", "@{upstream}^{commit}"])[0].decode().strip()
-            upstream = {"ref": ref, "sha": sha, "remote_url": url, "credential_removed": removed}
-    if upstream is None:
-        url_raw, code = _git(repo, ["remote", "get-url", "origin"], check=False)
-        origin = sanitize_remote(url_raw.decode().strip()) if code == 0 else (None, False)
-    else:
-        origin = (upstream["remote_url"], upstream["credential_removed"])
-    if (repo / ".gitmodules").exists():
-        collector.warnings.append(f"{name}/{'/'.join(parts)}: submodule working trees are not captured")
-    limit = collector.limits["max_total_bytes"]
-    unpushed = 0
-    bundle = False
-    if upstream is not None:
-        unpushed = int(_git(repo, ["rev-list", "--count", f"{upstream['sha']}..{head}"])[0].decode().strip())
-        spec = [branch, f"^{upstream['sha']}"] if unpushed else None
-    else:
-        unpushed = int(_git(repo, ["rev-list", "--count", head])[0].decode().strip())
-        spec = [branch or "HEAD"]  # a bundle needs a ref; a detached HEAD is carried as HEAD
-    if spec:
-        log_limit = limit
-        with open(scan_extra / f"repo-{index}-history.txt", "xb") as log:
-            _git(repo, ["log", "-p", "--no-ext-diff", "--no-textconv", "--binary", *spec], limit=log_limit, sink=log)
-        with open(out / "history.bundle", "xb") as sink:
-            size, _ = _git(repo, ["bundle", "create", "-", *spec], limit=limit, sink=sink)
-        collector.account(size)
-        bundle = True
-    patch_args = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", head]
-    status_args = ["diff", "--name-status", "-z", "--no-renames", head]
-    for _ in range(3):
-        before = _git(repo, patch_args, limit=limit)[0]
-        changed_raw = _git(repo, status_args)[0]
-        changed = []
-        fields = changed_raw.split(b"\0")[:-1] if changed_raw else []
-        for status_code, path in zip(fields[0::2], fields[1::2]):
-            rel = relpath(path.decode("utf-8"))
-            if status_code == b"D":
-                changed.append({"path": "/".join(rel), "sha256": None})
-            else:
+    label = f"{name}/{'/'.join(parts)}"
+    with root._dir(parts) as handle:
+        fd = handle if root.fd is not None else None
+        repo = root.path.joinpath(*parts)
+        try:
+            info = os.stat(".git", dir_fd=fd, follow_symlinks=False) if fd is not None else (repo / ".git").lstat()
+        except FileNotFoundError:
+            raise ValueError("selected repository has no .git directory") from None
+        if not stat.S_ISDIR(info.st_mode) or _reparse(info):
+            raise BoundaryRefused(f"{label}: .git must be a directory (linked worktrees are not supported)")
+
+        def git(args, **kwargs):
+            return _git(repo, args, fd=fd, **kwargs)
+
+        out = collector.payload / "repos" / str(index)
+        _private_dir(out)
+        head = git(["rev-parse", "--verify", "HEAD^{commit}"])[0].decode().strip()
+        branch_raw, code = git(["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
+        branch = branch_raw.decode().strip() if code == 0 else None
+        upstream = None
+        if branch:
+            ref_raw, code = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], check=False)
+            if code == 0:
+                ref = ref_raw.decode().strip()
+                remote_name = ref.split("/", 1)[0]
+                url_raw, code = git(["remote", "get-url", remote_name], check=False)
+                url, removed = sanitize_remote(url_raw.decode().strip()) if code == 0 else (None, False)
+                sha = git(["rev-parse", "--verify", "@{upstream}^{commit}"])[0].decode().strip()
+                upstream = {"ref": ref, "sha": sha, "remote_url": url, "credential_removed": removed}
+        if upstream is None:
+            url_raw, code = git(["remote", "get-url", "origin"], check=False)
+            origin = sanitize_remote(url_raw.decode().strip()) if code == 0 else (None, False)
+        else:
+            origin = (upstream["remote_url"], upstream["credential_removed"])
+        try:
+            os.stat(".gitmodules", dir_fd=fd, follow_symlinks=False) if fd is not None else (repo / ".gitmodules").lstat()
+            collector.warnings.append(f"{label}: submodule working trees are not captured")
+        except FileNotFoundError:
+            pass
+        limit = collector.limits["max_total_bytes"]
+        bundle = False
+        if upstream is not None:
+            unpushed = int(git(["rev-list", "--count", f"{upstream['sha']}..{head}"])[0].decode().strip())
+            spec = [branch, f"^{upstream['sha']}"] if unpushed else None
+        else:
+            unpushed = int(git(["rev-list", "--count", head])[0].decode().strip())
+            spec = [branch or "HEAD"]  # a bundle needs a ref; a detached HEAD is carried as HEAD
+        if spec:
+            # Scanned only: full text of every change, merges against their first parent.
+            with open(scan_extra / f"repo-{index}-history.txt", "xb") as log:
+                git(["log", "-p", "--text", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", *spec],
+                    limit=limit, sink=log)
+            with open(out / "history.bundle", "xb") as sink:
+                size, _ = git(["bundle", "create", "-", *spec], limit=limit, sink=sink)
+            collector.account(size)
+            bundle = True
+        patch_args = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+                      "--no-color", head]
+        status_args = ["diff", "--name-status", "-z", "--no-renames", head]
+        patch, check_copy = out / "worktree.patch.new", out / "worktree.patch.check"
+        unverifiable = 0
+        for attempt in range(3):
+            copies = scan_extra / f"repo-{index}-worktree-{attempt}"
+            with open(patch, "wb") as sink:
+                git(patch_args, limit=limit, sink=sink)
+            changed_raw = git(status_args)[0]
+            changed = []
+            unverifiable = 0
+            fields = changed_raw.split(b"\0")[:-1] if changed_raw else []
+            for status_code, raw in zip(fields[0::2], fields[1::2]):
+                rel = _decoded(raw)
+                if rel is None:
+                    unverifiable += 1  # restored by the patch, not checked by name
+                    continue
+                if status_code == b"D":
+                    changed.append({"path": "/".join(rel), "sha256": None})
+                    continue
                 full = parts + rel
                 collector.check(name, full)
-                with open(os.devnull, "wb") as discard:
-                    digest, _, mode = root.read(full, collector.limits["max_file_bytes"], discard)
+                if root.is_link(full):
+                    changed.append({"path": "/".join(rel), "sha256": None, "link": True})
+                    continue
+                copy = copies.joinpath(*rel)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                with open(copy, "xb") as sink:  # raw content is scanned too; binary hunks hide it
+                    digest, size, mode = root.read(full, collector.limits["max_file_bytes"], sink)
+                collector.account_scan(size)
                 changed.append({"path": "/".join(rel), "sha256": digest, "mode": mode})
-        if _git(repo, patch_args, limit=limit)[0] == before:
-            break
-    else:
-        raise ValueError("working copy kept changing during the snapshot")
-    patch_path = out / "worktree.patch"
-    patch_path.write_bytes(before)
-    collector.account(len(before))
-    untracked = []
-    listed = _git(repo, ["ls-files", "--others", "--exclude-standard", "-z"])[0]
-    for raw in (listed.split(b"\0")[:-1] if listed else []):
-        text = raw.decode("utf-8")
-        if text.endswith("/"):
-            collector.warnings.append(f"{name}/{'/'.join(parts)}: nested repository {text} is not captured")
-            continue
-        rel = relpath(text)
-        if _matches(collector.d["exclude"], parts + rel):
-            collector.skipped["excluded"] += 1
-            continue
-        collector.check(name, parts + rel)
-        digest, size, mode = collector.copy(name, parts + rel, out / "untracked" / Path(*rel))
-        untracked.append({"path": "/".join(rel), "sha256": digest, "size": size, "mode": mode})
+            with open(check_copy, "wb") as sink:
+                git(patch_args, limit=limit, sink=sink)
+            if sha256_file(check_copy) == sha256_file(patch):
+                break
+            shutil.rmtree(copies, ignore_errors=True)
+        else:
+            raise ValueError("working copy kept changing during the snapshot")
+        check_copy.unlink()
+        patch_path = out / "worktree.patch"
+        os.replace(patch, patch_path)
+        collector.account(patch_path.stat().st_size)
+        if unverifiable:
+            collector.warnings.append(f"{label}: {unverifiable} changed files have names that are checked only through the patch")
+        untracked = []
+        listed = git(["ls-files", "--others", "--exclude-standard", "-z"])[0]
+        for raw in (listed.split(b"\0")[:-1] if listed else []):
+            if raw.endswith(b"/"):
+                collector.warnings.append(f"{label}: a nested repository is not captured")
+                continue
+            rel = _decoded(raw)
+            if rel is None:
+                collector.skipped["unportable"] += 1
+                continue
+            if _matches(collector.d["exclude"], parts + rel):
+                collector.skipped["excluded"] += 1
+                continue
+            collector.check(name, parts + rel)
+            if root.is_link(parts + rel):
+                collector.skipped["links"] += 1
+                continue
+            digest, size, mode = collector.copy(name, parts + rel, out / "untracked" / Path(*rel))
+            untracked.append({"path": "/".join(rel), "sha256": digest, "size": size, "mode": mode})
     return {"index": index, "root": name, "path": "/".join(parts), "head": head, "branch": branch,
             "upstream": upstream, "origin_url": origin[0], "credential_removed": bool(origin[1]),
             "unpushed_commits": unpushed if upstream else None, "history_bundle": bundle,
-            "patch_sha256": hashlib.sha256(before).hexdigest(), "changed": changed, "untracked": untracked}
-
+            "patch_sha256": sha256_file(patch_path), "changed": changed, "untracked": untracked}
 
 def _gitleaks_mode(executable):
     """Pick the directory scan command and whether inline allow comments can be ignored.
@@ -637,12 +762,27 @@ def _index_dir(store, host):
     return store / "index" / host
 
 
+_ENTRY_TYPES = {"format": str, "host": str, "seq": int, "created": str, "profile": str, "object": str,
+                "object_sha256": str, "object_bytes": int, "prev": (str, type(None)), "recipients": list,
+                "scanned": str, "files": int, "repos": int, "noah": str}
+
+
 def _read_entry(path):
-    raw = bounded_read(path, MAX_INDEX_BYTES)
-    doc = json.loads(raw, object_pairs_hook=_unique)
-    if not isinstance(doc, dict) or set(doc) != {"entry", "sig"} or not isinstance(doc["entry"], dict):
+    """Read one index file and check the type of every field. Raises Unverified."""
+    try:
+        doc = json.loads(bounded_read(path, MAX_INDEX_BYTES), object_pairs_hook=_unique)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Unverified("malformed index entry") from error
+    if not isinstance(doc, dict) or set(doc) != {"entry", "sig"} or not isinstance(doc["sig"], str):
         raise Unverified("malformed index entry")
-    return doc["entry"], doc["sig"]
+    entry = doc["entry"]
+    if (not isinstance(entry, dict) or set(entry) != set(_ENTRY_TYPES)
+            or any(not isinstance(entry[k], t) or type(entry[k]) is bool for k, t in _ENTRY_TYPES.items())
+            or not re.fullmatch("[0-9a-f]{64}", entry["object_sha256"])
+            or (entry["prev"] is not None and not re.fullmatch("[0-9a-f]{64}", entry["prev"]))
+            or not 0 < entry["seq"] < 10 ** 8 or entry["object_bytes"] < 0):
+        raise Unverified("malformed index entry")
+    return entry, doc["sig"]
 
 
 def entry_hash(entry):
@@ -711,11 +851,22 @@ def snapshot(definition, store, signing_key, *, allow_unscanned=False, clock=tim
             payload = _private_dir(work / "payload")
             scan_extra = _private_dir(work / "scan-extra")
             collector = _Collector(definition, payload)
-            for name, parts, tree in definition["files"]:
-                (collector.add_tree if tree else collector.add_file)(name, parts)
-            repos = [_repo_state(collector, i, name, parts, scan_extra)
-                     for i, (name, parts) in enumerate(definition["repos"])]
+            try:
+                for name, parts, tree in definition["files"]:
+                    (collector.add_tree if tree else collector.add_file)(name, parts)
+                repos = [_repo_state(collector, i, name, parts, scan_extra)
+                         for i, (name, parts) in enumerate(definition["repos"])]
+            finally:
+                collector.close()
             scanner = scan_tree(work, allow_unscanned=allow_unscanned)
+            # An unchanged selection does not need a new generation.
+            content = hashlib.sha256(_canonical({"files": collector.files, "repos": repos,
+                                                 "recipients": definition["recipients"]})).hexdigest()
+            content_file = store / "state" / "content" / definition["host"]
+            if seq > 1 and content_file.is_file() and content_file.read_text(encoding="ascii").strip() == content:
+                return {"host": definition["host"], "seq": seq - 1, "unchanged": True, "files": len(collector.files),
+                        "bytes": collector.total, "scanned": scanner, "skipped": collector.skipped,
+                        "warnings": collector.warnings, "elapsed_ms": round((clock() - started) * 1000)}
             created = _now()
             manifest = {"format": SNAPSHOT_FORMAT, "host": definition["host"], "seq": seq, "created": created,
                         "profile": definition["profile"], "roots": sorted({f["root"] for f in collector.files} |
@@ -743,7 +894,10 @@ def snapshot(definition, store, signing_key, *, allow_unscanned=False, clock=tim
             index_tmp.write_bytes(_canonical({"entry": entry, "sig": signature}))
             _publish(store / obj, sealed)
             _publish(_index_dir(store, definition["host"]) / f"{seq:08d}.json", index_tmp)
-    return {"host": definition["host"], "seq": seq, "object": obj, "object_sha256": digest, "object_bytes": size,
+            _private_dir(content_file.parent)
+            content_file.write_text(content + "\n", encoding="ascii")
+    return {"host": definition["host"], "seq": seq, "unchanged": False, "object": obj, "object_sha256": digest,
+            "object_bytes": size,
             "files": len(collector.files), "bytes": collector.total, "scanned": scanner,
             "repos": [{"root": r["root"], "path": r["path"], "head": r["head"], "unpushed_commits": r["unpushed_commits"],
                        "changed": len(r["changed"]), "untracked": len(r["untracked"])} for r in repos],
@@ -791,22 +945,23 @@ def _trusted(trust, host):
     return (parse_public(value) if isinstance(value, str) else value), until
 
 
-def verify_store(store, host, trust, *, check_objects=True):
-    """Report every generation of one host and the newest restorable one."""
-    store = Path(store)
+def _load_index(store, host, trust):
+    """Read and verify every index entry of a host once. Malformed entries become problems."""
     identifier(host)
     key, until = _trusted(trust, host)
-    directory = _index_dir(store, host)
+    directory = _index_dir(Path(store), host)
     entries = {}
     problems = []
-    for path in sorted(directory.glob("*")) if directory.is_dir() else []:
+    highest = None
+    for path in sorted(directory.iterdir()) if directory.is_dir() else []:
         if not re.fullmatch(r"\d{8}\.json", path.name):
-            problems.append({"file": path.name, "problem": "unexpected file in index"})
+            problems.append({"file": path.name[:80], "problem": "unexpected file in index"})
             continue
         seq = int(path.stem)
+        highest = seq if highest is None or seq > highest else highest
         try:
             entry, signature = _read_entry(path)
-            if entry.get("format") != INDEX_FORMAT or entry.get("host") != host or entry.get("seq") != seq:
+            if entry["format"] != INDEX_FORMAT or entry["host"] != host or entry["seq"] != seq:
                 raise Unverified("index entry does not match its name")
             if key is None:
                 status = "unverified"
@@ -814,8 +969,10 @@ def verify_store(store, host, trust, *, check_objects=True):
                 key.verify(base64.b64decode(signature, validate=True), b"noah-index/v1\n" + _canonical(entry))
                 status = "signed"
             entries[seq] = {"entry": entry, "status": status, "hash": entry_hash(entry)}
-        except (Unverified, ValueError, InvalidSignature, OSError) as error:
-            problems.append({"seq": seq, "problem": "signature" if isinstance(error, InvalidSignature) else str(error)})
+        except InvalidSignature:
+            problems.append({"seq": seq, "problem": "signature"})
+        except (Unverified, ValueError, OSError) as error:
+            problems.append({"seq": seq, "problem": str(error)[:200]})
     if until is not None:
         anchored = set()
         last, expected = until
@@ -826,81 +983,176 @@ def verify_store(store, host, trust, *, check_objects=True):
         for seq, item in entries.items():
             if item["status"] == "signed" and seq not in anchored:
                 item["status"] = "after-retirement" if seq > until[0] else "unanchored"
+    for seq, item in entries.items():
+        if seq - 1 in entries:
+            item["chain"] = item["entry"]["prev"] == entries[seq - 1]["hash"]
+        else:
+            item["chain"] = (item["entry"]["prev"] is None) if seq == 1 else None
+    return key, entries, problems, highest
+
+
+def _expected_newest(trust, host, highest):
+    """The newest generation that should be restorable: the highest present, capped at a retirement."""
+    _, until = _trusted(trust, host)
+    if highest is not None and until is not None:
+        return min(highest, until[0])
+    return highest
+
+
+def _gaps(seqs):
+    """Missing sequence numbers between the lowest and highest, as [first, last] ranges."""
+    ranges = []
+    for previous, current in zip(seqs, seqs[1:]):
+        if current > previous + 1:
+            ranges.append([previous + 1, current - 1])
+    return ranges
+
+
+def _age(created):
+    try:
+        moment = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return round((datetime.now(timezone.utc) - moment).total_seconds())
+
+
+def _object_ok(store, host, seq, entry):
+    obj = Path(store) / entry["object"]
+    pattern = rf"objects/{re.escape(host)}/{seq:08d}-[0-9a-f]{{16}}\.tar\.gz\.age"
+    return bool(re.fullmatch(pattern, entry["object"]) and obj.is_file()
+                and obj.stat().st_size == entry["object_bytes"] and sha256_file(obj) == entry["object_sha256"])
+
+
+def verify_store(store, host, trust, *, check_objects=True):
+    """Report every generation of one host, the newest restorable one and whether anything is off.
+
+    `ok` is false when an index file is malformed or unsigned, a generation is
+    missing between others, an object fails its digest, or the newest index
+    file present is not the newest restorable generation. A deleted newest
+    generation leaves no trace here: compare `latest` and `age_seconds` with
+    another mirror or with the expected snapshot interval.
+    """
+    key, entries, problems, highest = _load_index(store, host, trust)
+    expected_newest = _expected_newest(trust, host, highest)
     report = []
     for seq in sorted(entries):
         item = entries[seq]
         entry = item["entry"]
-        prev_ok = None
-        if seq - 1 in entries:
-            prev_ok = entry["prev"] == entries[seq - 1]["hash"]
-        elif seq == 1:
-            prev_ok = entry["prev"] is None
-        object_ok = None
-        if check_objects:
-            obj = store / entry["object"]
-            pattern = rf"objects/{re.escape(host)}/{seq:08d}-[0-9a-f]{{16}}\.tar\.gz\.age"
-            object_ok = bool(re.fullmatch(pattern, entry["object"]) and obj.is_file()
-                             and obj.stat().st_size == entry["object_bytes"] and sha256_file(obj) == entry["object_sha256"])
-        report.append({"seq": seq, "created": entry["created"], "status": item["status"], "chain": prev_ok,
+        object_ok = _object_ok(store, host, seq, entry) if check_objects else None
+        report.append({"seq": seq, "created": entry["created"], "status": item["status"], "chain": item["chain"],
                        "object": object_ok, "object_bytes": entry["object_bytes"], "hash": item["hash"]})
-    seqs = sorted(entries)
-    missing = [s for s in range(seqs[0], seqs[-1]) if s not in entries] if seqs else []
     restorable = [r["seq"] for r in report if r["status"] == "signed" and r["object"] is not False and r["chain"] is not False]
-    return {"host": host, "generations": report, "missing": missing, "problems": problems,
-            "latest": seqs[-1] if seqs else None, "latest_restorable": restorable[-1] if restorable else None,
+    latest = restorable[-1] if restorable else None
+    gaps = _gaps(sorted(entries))
+    created = entries[latest]["entry"]["created"] if latest else None
+    ok = (key is not None and not problems and not gaps and latest is not None and latest == expected_newest
+          and all(r["object"] is not False for r in report))
+    return {"host": host, "ok": ok, "generations": report, "missing": gaps, "problems": problems[:100],
+            "highest_present": highest, "latest": max(entries) if entries else None,
+            "latest_restorable": latest, "latest_created": created, "age_seconds": _age(created) if created else None,
             "bytes": sum(r["object_bytes"] for r in report)}
 
 
 _MEMBER = re.compile(r"(noah/snapshot\.json|files/[a-z][a-z0-9-]{0,47}/.+|repos/\d{1,2}/(worktree\.patch|history\.bundle|untracked/.+))")
 
 
-def restore(store, host, identities, trust, out, *, seq=None, grant=None, limit=HARD_LIMITS["max_total_bytes"]):
-    """Verify one generation and unpack it into an empty staging directory."""
+def _fresh_output(out):
+    """Create the restore directory, or accept an empty one that only this account can use."""
+    out = Path(out)
+    try:
+        out.mkdir(mode=0o700)
+    except FileExistsError:
+        info = out.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _reparse(info) or any(out.iterdir()):
+            raise ValueError("restore output must be a new or empty directory") from None
+        if os.name != "nt" and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077):
+            raise BoundaryRefused("restore output must be owned by this account and private") from None
+    if os.name != "nt":
+        out.chmod(0o700)
+    return out
+
+
+def restore(store, host, identities, trust, out, *, seq=None, grant=None, min_seq=None, allow_older=False,
+            limit=HARD_LIMITS["max_total_bytes"]):
+    """Verify one generation and unpack it into a new private staging directory.
+
+    The newest index file present must be the generation restored, unless
+    `allow_older` is set or a specific `seq` is requested. `min_seq` refuses
+    anything older than a sequence known from outside this store.
+    """
     started = time.monotonic()
     store = Path(store)
-    out = Path(out)
-    key, _ = _trusted(trust, host)
+    key, entries, problems, highest = _load_index(store, host, trust)
     if key is None:
         raise Unverified("a pinned host signing key is required to restore")
-    report = verify_store(store, host, trust, check_objects=False)
-    usable = {g["seq"]: g for g in report["generations"] if g["status"] == "signed" and g["chain"] is not False}
-    candidates = [seq] if seq is not None else sorted(usable, reverse=True)
-    if seq is not None and seq not in usable:
-        raise Unverified("requested generation is not signed by the pinned key or breaks the chain")
+    usable = sorted(s for s, item in entries.items() if item["status"] == "signed" and item["chain"] is not False)
+    if seq is not None:
+        if seq not in usable:
+            raise Unverified("requested generation is not signed by the pinned key or breaks the chain")
+        candidates = [seq]
+    else:
+        candidates = sorted(usable, reverse=True)
+    if min_seq is not None:
+        candidates = [c for c in candidates if c >= min_seq]
+    out = Path(out)
     chosen = entry = None
     skipped = []
-    for candidate in candidates:
-        found, _ = _read_entry(_index_dir(store, host) / f"{candidate:08d}.json")
-        obj = store / found["object"]
-        if (re.fullmatch(rf"objects/{re.escape(host)}/{candidate:08d}-[0-9a-f]{{16}}\.tar\.gz\.age", found["object"])
-                and obj.is_file() and sha256_file(obj) == found["object_sha256"]):
-            chosen, entry = candidate, found
-            break
-        skipped.append(candidate)
-    if chosen is None:
-        raise Unverified("no signed generation with an intact sealed object is available")
-    if out.exists() and any(out.iterdir()):
-        raise ValueError("restore output must be empty")
-    _private_dir(out)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".noah-open-") as work:
-        archive = Path(work) / "snapshot.tar.gz"
-        with open(obj, "rb") as source, open(archive, "xb") as sink:
+        work = Path(work)
+        sealed = work / "snapshot.tar.gz.age"
+        for candidate in candidates:
+            found = entries[candidate]["entry"]
+            # Copy the object once while hashing it, then use only the private copy.
+            source = store / found["object"]
+            if re.fullmatch(rf"objects/{re.escape(host)}/{candidate:08d}-[0-9a-f]{{16}}\.tar\.gz\.age", found["object"]) \
+                    and source.is_file():
+                with open(source, "rb") as stream:
+                    digest = _write_new(sealed, _Bounded(stream, found["object_bytes"]))
+                if digest == found["object_sha256"] and sealed.stat().st_size == found["object_bytes"]:
+                    chosen, entry = candidate, found
+                    break
+                sealed.unlink()
+            skipped.append(candidate)
+        if chosen is None:
+            raise Unverified("no signed generation with an intact sealed object is available"
+                             + (" at or after the required sequence" if min_seq is not None else ""))
+        newest = _expected_newest(trust, host, highest) or chosen
+        if seq is None and chosen != newest and not allow_older:
+            raise Unverified(f"the newest generation {newest} is not restorable; generation {chosen} is. "
+                             "Check the other mirror, or pass allow-older to restore it")
+        archive = work / "snapshot.tar.gz"
+        with open(sealed, "rb") as source, open(archive, "xb") as sink:
             try:
                 agefmt.decrypt_stream(identities, source, sink)
             except agefmt.AgeError as error:
                 raise Unverified(str(error)) from None
+        _fresh_output(out)
         manifest = _extract(archive, out, limit)
     if manifest["host"] != host or manifest["seq"] != chosen or manifest["created"] != entry["created"]:
         raise Unverified("snapshot does not match its index entry")
     granted = _grant(out, manifest, grant or {})
-    fell_back = report["latest"] if seq is None and report["latest"] != chosen else None
-    return {"host": host, "seq": chosen, "created": entry["created"], "fell_back_from": fell_back,
-            "skipped_generations": skipped, "index_problems": len(report["problems"]),
+    return {"host": host, "seq": chosen, "created": entry["created"], "age_seconds": _age(entry["created"]),
+            "highest_present": highest, "fell_back_from": highest if highest is not None and highest != chosen else None,
+            "skipped_generations": skipped, "index_problems": len(problems),
             "files": len(manifest["files"]), "repos": [{"root": r["root"], "path": r["path"], "head": r["head"],
                                                         "branch": r["branch"]} for r in manifest["repos"]],
-            "roots": manifest["roots"], "granted": granted, "missing_generations": report["missing"],
+            "roots": manifest["roots"], "granted": granted, "missing_generations": _gaps(sorted(entries)),
             "elapsed_ms": round((time.monotonic() - started) * 1000)}
 
+
+class _Bounded:
+    """A reader that refuses to deliver more than the expected number of bytes."""
+
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.left = size + 1
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            return b""
+        chunk = self.stream.read(min(n if n > 0 else self.left, self.left))
+        self.left -= len(chunk)
+        return chunk
 
 def _grant(out, manifest, grant):
     """Move the verified parts of one root into a staging tree owned by its account.
@@ -1034,8 +1286,17 @@ def _require_owner(path):
         raise ValueError("destination root does not exist; create it as its owner first") from None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise BoundaryRefused("destination root must be a plain directory")
-    if os.name != "nt" and info.st_uid != os.geteuid():
-        raise BoundaryRefused("run this step as the owner of the destination")
+    if not _private_to_me(info):
+        raise BoundaryRefused("run this step as the owner of the destination, which no other account may write to")
+
+
+def _private_to_me(info):
+    """True if only this account (or its own primary group) can change entries in a directory."""
+    if os.name == "nt":
+        return True
+    mode = stat.S_IMODE(info.st_mode)
+    return (info.st_uid == os.geteuid() and not mode & 0o002
+            and (not mode & 0o020 or info.st_gid == os.getegid()))
 
 
 def _write_restored(source, root, parts, mode, replace):
@@ -1048,7 +1309,7 @@ def _write_restored(source, root, parts, mode, replace):
         except FileNotFoundError:
             current.mkdir(mode=0o700)
             continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or _reparse(info) or not _private_to_me(info):
             return "conflict"
     if target.exists() or target.is_symlink():
         if target.is_symlink() or not target.is_file():
@@ -1163,7 +1424,11 @@ def apply_repo(staging, root, path, clone, *, allow_other_remote=False):
     mismatched = []
     for item in repo["changed"] + repo["untracked"]:
         target = clone.joinpath(*relpath(item["path"]))
-        actual = sha256_file(target) if target.is_file() else None
+        if item.get("link"):
+            if not target.is_symlink():
+                mismatched.append(item["path"])
+            continue
+        actual = sha256_file(target) if target.is_file() and not target.is_symlink() else None
         if actual != item["sha256"]:
             mismatched.append(item["path"])
     head = _git(clone, ["rev-parse", "HEAD"])[0].decode().strip()
@@ -1183,10 +1448,14 @@ def remote_id(remote):
     return hashlib.sha256(remote.encode()).hexdigest()[:16]
 
 
-def prune_local(store, host, keep, remotes, *, apply=False):
-    """Remove local sealed objects already verified on every remote. Index entries stay."""
+def prune_local(store, host, keep, remotes, *, apply=False, without_remotes=False):
+    """Remove local sealed objects already verified on every remote. Index entries stay.
+
+    `without_remotes` is for a host that has no mirrors: it keeps the newest
+    `keep` objects so that the local disk does not fill up.
+    """
     store = Path(store)
-    if keep < 1 or not remotes:
+    if keep < 1 or (not remotes and not without_remotes):
         raise ValueError("keep at least one generation and name every required remote")
     seqs = sorted(int(p.stem) for p in _index_dir(store, host).glob("*.json") if re.fullmatch(r"\d{8}", p.stem))
     removable = []

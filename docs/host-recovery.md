@@ -9,7 +9,7 @@ A snapshot keeps only what the host definition selects:
 - Files and trees under named roots, for example a work account's home and a service's configuration directory.
 - Git working copies: the HEAD commit, commits not yet on the upstream (as a Git bundle), the uncommitted diff against HEAD and untracked files that Git does not ignore.
 
-The operating system, packages, caches and anything that can be downloaded again are rebuilt, not copied. Credentials are never copied: provider sign-in, SSH keys, storage keys and tokens are issued again for the new host. Process memory, terminal sessions and running AI sessions are not moved. Empty directories, symbolic links, file ownership, ACLs, extended attributes, ignored files, submodule working trees and the split between staged and unstaged changes are not kept. Permission bits are.
+The operating system, packages, caches and anything that can be downloaded again are rebuilt, not copied. Credentials are never copied: provider sign-in, SSH keys, storage keys and tokens are issued again for the new host. Process memory, terminal sessions and running AI sessions are not moved. Empty directories, symbolic links (except links that Git tracks in a working copy, which the diff carries), file ownership, ACLs, extended attributes, ignored files, submodule working trees and the split between staged and unstaged changes are not kept. Permission bits are. Names that are not valid UTF-8 are counted as `unportable` and skipped.
 
 ## Keys and who holds them
 
@@ -62,9 +62,10 @@ A snapshot from one profile can be restored on a host of another profile if the 
 - Paths are relative POSIX paths under a root. Trees are walked without following links; links, sockets and devices are counted and skipped, and `.git` directories inside trees are skipped (list working copies under `repos`).
 - `exclude` patterns skip files and directories. A pattern without `/` matches any path component.
 - `deny` patterns make the snapshot fail if a selection reaches them. Use it for data that must never leave the host class, such as another organisation's work.
-- Credential stores always fail the snapshot unless they are excluded explicitly: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `.cloudflared`, keyrings, `.config/gh`, `.config/gcloud`, `.config/rclone`, `.config/kinko`, `.env` and `.env.*`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `credentials*`, `auth.json`, `*.pem`, `*.key`, `id_*` key files, `*.sign` and similar.
+- Credential stores always fail the snapshot unless they are excluded explicitly: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `.cloudflared`, keyrings, `.config/gh`, `.config/gcloud`, `.config/rclone`, `.config/kinko`, `.env` and `.env.*`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.s3cfg`, `.dockercfg`, `credentials*`, `auth.json`, WireGuard and NetworkManager connection files, `*.pem`, `*.key`, `id_*` key files, `*.sign` and similar.
 - `limits` may lower or raise `max_total_bytes`, `max_file_bytes` and `max_files` up to 1 GiB, 256 MiB and 100,000.
-- `system` is used by `host-apply` and `host-cycle`: `user` (required), `packages` (default `git`, `rclone`, `gitleaks`), `remotes` (up to four rclone remotes or local directories), and the paths `store`, `signing_key`, `definition_path`, `trigger_dir` and `noah_command`, which default to `/var/lib/many-noah/store`, `/etc/many-noah/host.sign`, `/etc/many-noah/host.json`, `/var/lib/many-noah/trigger` and `/usr/local/bin/many-noah`.
+- `system` is used by `host-apply` and `host-cycle`: `user` (required), `packages` (default `git`, `rclone`, `gitleaks`), `remotes` (up to four rclone remotes or local directories), and the paths `store`, `signing_key`, `definition_path`, `trigger_dir`, `status_path` and `noah_command`, which default to `/var/lib/many-noah/store`, `/etc/many-noah/host.sign`, `/etc/many-noah/host.json`, `/var/lib/many-noah/trigger`, `/var/lib/many-noah/status.json` and `/usr/local/bin/many-noah`.
+- `host-apply` and `host-cycle` read the definition only if it and its directory are owned by root and not writable by others, because the definition decides what root copies.
 
 ## Store layout
 
@@ -72,6 +73,7 @@ A snapshot from one profile can be restored on a host of another profile if the 
 objects/<host>/<seq>-<digest16>.tar.gz.age   sealed snapshot (age, X25519)
 index/<host>/<seq>.json                       signed entry: seq, time, object digest and size, previous entry hash
 state/offsite/<remote-id>/<host>/<seq>        local only: copy verified on that mirror
+state/content/<host>                          local only: digest of the last sealed content
 tmp/, .lock                                   local only
 ```
 
@@ -90,15 +92,15 @@ All host commands print one JSON object on standard output. On failure they prin
 | `host-check PROFILE [--path P]` | anyone | Observed memory, swap, disk and architecture with findings; `fits` is false on an error finding |
 | `host-plan DEF` | root | What `host-apply` would change, and the profile check |
 | `host-apply DEF [--skip STEP]` | root | Packages, work account (refused if it is in an administrative group), swap, slice and journal limits, store and signing key, snapshot units. Prints the signing public key |
-| `snapshot DEF --store S --signing-key K [--allow-unscanned]` | root | Seals one generation |
-| `host-cycle DEF` | root (the service) | Snapshot, copy to every remote, prune local objects verified everywhere. `ok` is false if a remote failed; that copy stays pending |
-| `request-snapshot [--wait SECONDS]` | work account | Asks the service for a run. With `--wait`, returns after a run that started after the request has finished, with its `ok`, `seq` and per-remote result from the public status file `/var/lib/many-noah/status.json` |
-| `store-verify STORE HOST --trust ...` | anyone | Every generation with signature, chain and object status, gaps, problems and the newest restorable |
-| `offsite-push STORE REMOTE HOST` | root | Copies pending generations and verifies them by downloading them again |
-| `offsite-fetch REMOTE DEST HOST --trust ... [--seq N]` | restorer | Downloads the index and the newest generation whose object verifies |
-| `restore-host STORE HOST OUT --identity ID --trust ... [--seq N] [--grant ROOT=USER]` | root or owner | Verifies and unpacks one generation into an empty directory. A grant moves that root's part into `OUT/grant-ROOT/`, owned by USER |
-| `place STAGING --map ROOT=/path [--dry-run] [--replace]` | owner of each destination | Writes restored files. Existing different files are reported as conflicts and left alone unless `--replace`, which keeps `<name>.noah-prev` |
-| `apply-repo STAGING ROOT PATH CLONE` | owner of the clone | In a clean clone of the same remote: fetches the bundle, checks out the branch at the saved HEAD, applies the diff, writes untracked files and verifies every hash |
+| `snapshot DEF --store S --signing-key K [--allow-unscanned]` | root | Seals one generation. If the selected content is identical to the last generation, reports `unchanged: true` with that sequence number and adds nothing |
+| `host-cycle DEF` | root (the service) | Snapshot, copy to every remote, prune local objects verified everywhere (or keep the profile's number of generations when there is no remote). Refuses with 4 when free disk is below the profile. `ok` is false if a remote failed; that copy stays pending |
+| `request-snapshot [--wait SECONDS] [--status PATH]` | work account | Asks the service for a run. With `--wait`, returns after a run that started after the request has finished, with its `ok`, `seq` and per-remote result from the public status file |
+| `store-verify STORE HOST --trust ... [--no-objects]` | anyone | Every generation with signature, chain and object status, `missing` sequence ranges, `problems`, `highest_present`, `latest_restorable`, its `age_seconds` and the total `bytes`. `ok` is true only when the highest index file present is restorable and nothing is missing or wrong |
+| `offsite-push STORE REMOTE HOST` | root | Copies pending generations and verifies them by downloading them again. Generations whose verified copy disappeared from the remote are copied again, or reported with 8 when they are no longer local |
+| `offsite-fetch REMOTE DEST HOST --trust ... [--seq N] [--min-seq N]` | restorer | Downloads the index and the newest generation whose object verifies. Reports `highest_present`, `problems`, `missing` and `age_seconds` |
+| `restore-host STORE HOST OUT --identity ID --trust ... [--seq N] [--min-seq N] [--allow-older] [--grant ROOT=USER]` | root or owner | Verifies and unpacks one generation into a new directory or an empty one that only the caller can change. Refuses with 5 when the highest index file present is not restorable, unless `--allow-older` or `--seq` says which older generation to use; `--min-seq` refuses anything older. A grant moves that root's part into `OUT/grant-ROOT/`, owned by USER |
+| `place STAGING --map ROOT=/path [--dry-run] [--replace]` | owner of each destination | Writes restored files. Existing different files, links and directories that another account can change are reported as conflicts and left alone; `--replace` replaces different regular files and keeps `<name>.noah-prev`. Roots without a mapping are listed as `unmapped_roots` |
+| `apply-repo STAGING ROOT PATH CLONE [--allow-other-remote]` | owner of the clone | In a clean clone of the same remote: fetches the bundle, checks out the branch at the saved HEAD, applies the diff, writes untracked files and verifies every hash and tracked link |
 | `store-prune STORE HOST --keep N --require-remote R...` | root | Removes local objects already verified on every named remote. Index entries stay |
 
 Trust is given as `--trust HOST=ed25519:BASE64` or `--trust-file F` with `{"hosts": {"HOST": "ed25519:BASE64"}}`. For a lost or retired host use `{"key": "ed25519:BASE64", "until_seq": N, "until_hash": HASH}` or add `--retired HOST=N:HASH`, taking HASH from the `hash` that `store-verify` reports for generation N. Later entries are reported as `after-retirement` and entries the chain does not reach as `unanchored`; neither is restored.
@@ -111,7 +113,7 @@ A generation counts as saved off-site only when `offsite-push` (or `host-cycle`)
 
 ### Prepare a new host
 
-1. On a trusted machine, keep the offline kit next to the mirrors: `python scripts/make_kit.py KIT --python 3.12 --arch x86_64`. On the host, as root: `sh KIT/install.sh`. The kit carries the source, the locked wheels and SHA256SUMS, so it needs neither GitHub nor PyPI.
+1. On a trusted machine, build the offline kit and keep it next to the mirrors: `python scripts/make_kit.py KIT --python 3.12 --arch x86_64`. Record the printed `fingerprint` (the SHA-256 of `SHA256SUMS`) with the trust file, not inside the kit. On the host, as root, compare `sha256sum KIT/SHA256SUMS` with the recorded value, then run `sh KIT/install.sh FINGERPRINT`; it installs nothing if the value differs or any file fails its checksum. The kit carries the source, the locked wheels and SHA256SUMS, so it needs neither GitHub nor PyPI.
 2. `many-noah host-check 2g` (the intended profile).
 3. Copy the host definition to `/etc/many-noah/host.json` and run `many-noah host-plan`, then `many-noah host-apply`.
 4. Record the printed signing public key in the owner's trust file under the new host name.
@@ -119,14 +121,14 @@ A generation counts as saved off-site only when `offsite-push` (or `host-cycle`)
 
 ### Keep it protected
 
-The timer runs `host-cycle` at the profile's interval, and the work account can call `many-noah request-snapshot --wait 300` after a configuration change or at the end of a task. A request made while a run is active is served by another run right after it. The status file holds times, sequence numbers and remote ids only. Check `store-verify` against each mirror from the owner's side now and then. A failed remote copy stays pending and is retried on the next cycle.
+The timer runs `host-cycle` at the profile's interval, and the work account can call `many-noah request-snapshot --wait 300` after a configuration change or at the end of a task. A request made while a run is active is served by another run right after it, at most once a minute. The status file holds times, sequence numbers and remote ids only. Check `store-verify` against each mirror from the owner's side now and then; `ok` false or a large `age_seconds` needs attention. A failed remote copy stays pending and is retried on the next cycle.
 
 ### Replace a lost host
 
 1. Keep the old host out of service: revoke its mirror credential, provider sessions, VPN identity and any task leases. Its index entries remain valid for restoring. In the trust file, record the last generation you accept and its `hash` from `store-verify` as `{"key": "ed25519:...", "until_seq": N, "until_hash": "..."}` (or pass `--retired OLD-HOST=N:HASH`). Only that entry and the earlier entries its chain reaches are restored, so a stolen key can neither add later generations nor replace earlier ones.
 2. Build the new host as above with a new host name and signing key.
-3. Fetch from the first mirror that works: `many-noah offsite-fetch REMOTE /root/restore/store OLD-HOST --trust-file trust.json`. It falls back to older generations if the newest object is damaged.
-4. `many-noah restore-host /root/restore/store OLD-HOST /var/lib/many-noah/restore/staging --identity owner.agekey --trust-file trust.json --grant acct=dev`. Remove the identity from the host afterwards.
+3. Fetch from every mirror that works, each into its own empty directory: `many-noah offsite-fetch REMOTE /root/restore/store-1 OLD-HOST --trust-file trust.json`. Use the mirror with the highest `seq`, and pass the largest `highest_present` of all mirrors as `--min-seq` in the next step so that a mirror that lost its newest files cannot roll the host back silently. If no mirror can restore the newest generation, decide explicitly whether an older one is acceptable (`--allow-older` or `--seq N`).
+4. `many-noah restore-host /root/restore/store-1 OLD-HOST /var/lib/many-noah/restore/staging --identity owner.agekey --trust-file trust.json --min-seq N --grant acct=dev`. Check `age_seconds` (how old the restored state is) and `missing_generations`. Remove the identity from the host afterwards.
 5. As root, `place` the root-owned roots from the staging directory. As the work account, `place STAGING/grant-acct --map acct=/home/dev`.
 6. As the work account, clone each repository from its remote with the new host's own credentials and run `apply-repo STAGING/grant-acct acct work/project ~/work/project`.
 7. Sign in to providers again through their official flows and resume work from the task system with a new assignment.

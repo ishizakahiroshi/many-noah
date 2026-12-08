@@ -1,5 +1,7 @@
 # Provision, preserve, recover
 
+This page covers worker images and text checkpoints of a task. To preserve and replace a whole host, see [host recovery](host-recovery.md).
+
 ## Boundaries and design decisions
 
 ```text

@@ -17,7 +17,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from . import host as h
 from . import offsite
 
-ADMIN_GROUPS = {"root", "sudo", "admin", "wheel", "adm", "docker", "lxd", "libvirt", "kvm", "disk", "shadow"}
+ADMIN_GROUPS = {"root", "sudo", "admin", "wheel", "adm", "docker", "lxd", "incus", "incus-admin", "libvirt", "kvm",
+                "disk", "shadow", "systemd-journal"}
 STEPS = ("packages", "user", "swap", "limits", "journal", "store", "units")
 DEFAULTS = {"store": "/var/lib/many-noah/store", "signing_key": "/etc/many-noah/host.sign",
             "definition_path": "/etc/many-noah/host.json", "trigger_dir": "/var/lib/many-noah/trigger",
@@ -57,8 +58,7 @@ def units(definition, system):
 Description=Many Noah host snapshot and off-site copy
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=600
-StartLimitBurst=10
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -125,6 +125,25 @@ def _account(name):
         return None
     groups = {g.gr_name for g in grp.getgrall() if name in g.gr_mem} | {grp.getgrgid(record.pw_gid).gr_name}
     return record, groups
+
+
+def _may_sudo(user):
+    """True if sudo lists any rule for the account. Unknown sudo setups count as allowed."""
+    if not Path("/usr/bin/sudo").exists():
+        return False
+    result = _run("sudo", "-n", "-l", "-U", user, check=False)
+    text = result.stdout.decode("utf-8", "replace")
+    return not ("is not allowed to run sudo" in text or "not allowed to execute" in text)
+
+
+def check_definition_file(path):
+    """The definition decides what root seals and where it goes. Only root may change it."""
+    if os.name == "nt" or os.geteuid() != 0:
+        return
+    for target in (Path(path), Path(path).parent):
+        info = target.lstat()
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+            raise PermissionError("the host definition and its directory must be owned by root and not writable by others")
 
 
 def _write_if_changed(path, content, mode=0o644):
@@ -200,6 +219,8 @@ def apply(definition, *, skip=()):
         bad = sorted(account[1] & ADMIN_GROUPS)
         if bad:
             raise PermissionError("work account belongs to an administrative group: " + ", ".join(bad))
+        if _may_sudo(system["user"]):
+            raise PermissionError("work account has sudo rules")
         home = Path(account[0].pw_dir)
         home.chmod(0o700)
         report["steps"]["user"] = {"created": created, "uid": account[0].pw_uid, "home_mode": "0700"}
@@ -220,7 +241,7 @@ def apply(definition, *, skip=()):
             fstab = Path("/etc/fstab")
             line = "/swapfile none swap sw 0 0\n"
             text = fstab.read_text(encoding="utf-8") if fstab.exists() else ""
-            if line not in text:
+            if state == "enabled" and line not in text:
                 fstab.write_text(text + ("" if text.endswith("\n") or not text else "\n") + line, encoding="utf-8")
             report["steps"]["swap"] = {"state": state, "size_mib": size}
     if "limits" not in skip:

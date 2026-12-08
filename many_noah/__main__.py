@@ -117,8 +117,11 @@ def host_main(argv):
             sub.add_argument("out", type=Path)
             sub.add_argument("--identity", type=Path, required=True)
             sub.add_argument("--grant", action="append", default=[], help="ROOT=USER: hand that root's files to USER")
+            sub.add_argument("--allow-older", action="store_true",
+                             help="restore the newest intact generation even if a newer index file is not restorable")
         if name != "store-verify":
             sub.add_argument("--seq", type=int)
+            sub.add_argument("--min-seq", type=int, help="refuse generations older than this (known from another mirror)")
         else:
             sub.add_argument("--no-objects", action="store_true")
         sub.add_argument("--trust", action="append", help="HOST=ed25519:BASE64")
@@ -208,6 +211,9 @@ def _run_host(a):
         from . import system
         return system.request_snapshot(a.trigger_dir, a.status, a.wait)
     if a.cmd in ("host-plan", "host-apply", "host-cycle", "snapshot"):
+        if a.cmd in ("host-apply", "host-cycle"):
+            from . import system
+            system.check_definition_file(a.definition)
         definition = _host_definition(a.definition)
         if a.cmd == "snapshot":
             return h.snapshot(definition, a.store, h.load_signing_key(a.signing_key), allow_unscanned=a.allow_unscanned)
@@ -220,11 +226,12 @@ def _run_host(a):
     if a.cmd == "offsite-push":
         return offsite.push(a.store, a.remote, a.host)
     if a.cmd == "offsite-fetch":
-        return offsite.fetch(a.remote, a.dest, a.host, _trust(a), seq=a.seq)
+        return offsite.fetch(a.remote, a.dest, a.host, _trust(a), seq=a.seq, min_seq=a.min_seq)
     if a.cmd == "restore-host":
         identities = agefmt.parse_identities(r.bounded_read(a.identity, 65536).decode("ascii"))
         grant = dict(item.partition("=")[::2] for item in a.grant)
-        return h.restore(a.store, a.host, identities, _trust(a), a.out, seq=a.seq, grant=grant)
+        return h.restore(a.store, a.host, identities, _trust(a), a.out, seq=a.seq, grant=grant, min_seq=a.min_seq,
+                         allow_older=a.allow_older)
     if a.cmd == "place":
         mapping = {}
         for item in a.map:

@@ -3,7 +3,9 @@
 The kit holds the committed source, the locked dependency wheels for the
 selected Python versions and architectures, an installer and SHA256SUMS. Keep
 a copy next to the off-site store so a replacement host can install Noah
-without reaching GitHub or PyPI. Run from a clean checkout:
+without reaching GitHub or PyPI. The printed fingerprint (SHA-256 of
+SHA256SUMS) belongs in a trusted place outside the kit; install.sh refuses to
+run without it. Run from a clean checkout:
 
     python scripts/make_kit.py OUT --python 3.12 --python 3.14 --arch x86_64
 """
@@ -60,7 +62,10 @@ def main(argv=None):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         sums.append(f"{digest}  {path.relative_to(a.out).as_posix()}\n")
     (a.out / "SHA256SUMS").write_text("".join(sums), encoding="ascii", newline="\n")
+    fingerprint = hashlib.sha256((a.out / "SHA256SUMS").read_bytes()).hexdigest()
     print(f"kit {commit} with {len(list(wheels.iterdir()))} wheels in {a.out}")
+    # Record this value outside the kit (for example next to the trust file); install.sh requires it.
+    print(f"fingerprint {fingerprint}")
 
 
 if __name__ == "__main__":

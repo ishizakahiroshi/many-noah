@@ -166,8 +166,12 @@ class SnapshotRestoreTests(HostFixture):
         data = bytearray(newest.read_bytes())
         data[-1] ^= 1
         newest.write_bytes(bytes(data))
-        result = h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "out")
+        with self.assertRaisesRegex(h.Unverified, "newest generation 2 is not restorable"):
+            h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "out0")
+        self.assertFalse((self.tmp / "out0").exists())
+        result = h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "out", allow_older=True)
         self.assertEqual((result["seq"], result["fell_back_from"], result["skipped_generations"]), (1, 2, [2]))
+        self.assertFalse(h.verify_store(self.store, "dev-a", self.trust)["ok"])
         newest.unlink()
         self.assertEqual(h.verify_store(self.store, "dev-a", self.trust)["generations"][1]["object"], False)
         with self.assertRaises(h.Unverified):
@@ -188,7 +192,60 @@ class SnapshotRestoreTests(HostFixture):
         (index.parent / "00000003.json").write_text(index.read_text())  # an old entry copied to a new name
         report = h.verify_store(self.store, "dev-a", self.trust)
         self.assertTrue(any(p.get("seq") == 3 for p in report["problems"]))
-        self.assertEqual(h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o")["seq"], 1)
+        self.assertEqual(h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o",
+                                   allow_older=True)["seq"], 1)
+        self.assertFalse(report["ok"])
+
+    def test_deleted_or_malformed_newest_generation_is_reported(self):
+        for text in ("# one\n", "# two\n", "# three\n"):
+            (self.home / "notes" / "plan.md").write_text(text)
+            self.snap()
+        healthy = h.verify_store(self.store, "dev-a", self.trust)
+        self.assertTrue(healthy["ok"])
+        self.assertEqual((healthy["highest_present"], healthy["latest_restorable"]), (3, 3))
+        self.assertLess(healthy["age_seconds"], 600)
+        # Someone with write access removes the newest generation completely.
+        newest = self.store / "index" / "dev-a" / "00000003.json"
+        obj = self.store / json.loads(newest.read_text())["entry"]["object"]
+        newest.unlink()
+        obj.unlink()
+        with self.assertRaisesRegex(h.Unverified, "required sequence"):
+            h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o1", min_seq=3)
+        # A malformed newer index file is a problem, not a crash, and blocks a silent fallback.
+        newest.write_text(json.dumps({"entry": {"seq": 3}, "sig": 1}))
+        report = h.verify_store(self.store, "dev-a", self.trust)
+        self.assertEqual((report["ok"], report["highest_present"], report["latest_restorable"]), (False, 3, 2))
+        self.assertEqual(report["problems"][0]["seq"], 3)
+        with self.assertRaises(h.Unverified):
+            h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o2")
+        self.assertEqual(h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o3",
+                                   allow_older=True)["seq"], 2)
+        # Gaps are reported as ranges, whatever the numbers are.
+        (self.store / "index" / "dev-a" / "99999999.json").write_text(
+            (self.store / "index" / "dev-a" / "00000001.json").read_text())
+        self.assertEqual(h._gaps([1, 2, 99999999]), [[3, 99999998]])
+
+    def test_restore_output_must_be_new_or_private(self):
+        self.snap()
+        busy = self.tmp / "busy"
+        busy.mkdir()
+        (busy / "x").write_text("x")
+        with self.assertRaises(ValueError):
+            h.restore(self.store, "dev-a", self.identities(), self.trust, busy)
+        if os.name != "nt":
+            shared = self.tmp / "shared"
+            shared.mkdir(mode=0o777)
+            shared.chmod(0o777)
+            with self.assertRaises(h.BoundaryRefused):
+                h.restore(self.store, "dev-a", self.identities(), self.trust, shared)
+
+    def test_identical_content_does_not_add_a_generation(self):
+        first = self.snap()
+        second = self.snap()
+        self.assertEqual((second["unchanged"], second["seq"]), (True, first["seq"]))
+        self.assertEqual(len(list((self.store / "objects" / "dev-a").iterdir())), 1)
+        (self.home / "notes" / "plan.md").write_text("# changed\n")
+        self.assertEqual(self.snap()["seq"], 2)
 
     def test_entries_after_retirement_are_not_accepted(self):
         for text in ("# one\n", "# two\n", "# three after the host was declared lost\n"):
@@ -274,6 +331,68 @@ class BoundaryTests(HostFixture):
         (self.home / "linkdir").symlink_to(self.tmp, target_is_directory=True)
         with self.assertRaises(h.BoundaryRefused):
             self.snap(files=[{"root": "acct", "path": "linkdir/outside.txt"}])
+
+    def test_odd_entries_in_trees_are_skipped(self):
+        (self.home / "notes" / ".git").write_text("gitdir: elsewhere\n")
+        result = self.snap()
+        self.assertEqual((result["files"], result["skipped"]["unportable"]), (3, 1))
+
+    def test_links_in_the_path_to_a_root_are_refused(self):
+        if not can_symlink(self.tmp):
+            self.skipTest("symbolic links need extra privileges on this system")
+        outside = self.tmp / "outside"
+        (outside / "inner").mkdir(parents=True)
+        (outside / "inner" / "a.txt").write_text("outside\n")
+        (self.tmp / "via").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(h.BoundaryRefused):
+            self.snap(roots={"acct": str(self.tmp / "via" / "inner")}, files=[{"root": "acct", "path": "a.txt"}],
+                      repos=[])
+
+    def test_secrets_hidden_in_binary_changes_and_merges_are_found(self):
+        # A tracked file that git treats as binary.
+        (self.repo / "blob.bin").write_bytes(b"\0header\n")
+        git(self.repo, "add", "blob.bin")
+        git(self.repo, "commit", "-qm", "binary")
+        git(self.repo, "push", "-q", "origin", "main")
+        (self.repo / "blob.bin").write_bytes(b"\0header\n" + PRIVATE_MARKER.encode() + b"\nAAAA\n")
+        with self.assertRaisesRegex(r.ScannerRejected, "worktree"):
+            self.snap()
+        git(self.repo, "checkout", "--", "blob.bin")
+        # A key that arrives only through an unpushed merge commit.
+        git(self.repo, "checkout", "-qb", "side")
+        (self.repo / "side.txt").write_text("side\n")
+        git(self.repo, "add", "side.txt")
+        git(self.repo, "commit", "-qm", "side")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "merge", "--no-commit", "--no-ff", "-q", "side")
+        (self.repo / "merged.txt").write_text(PRIVATE_MARKER + "\nBBBB\n")
+        git(self.repo, "add", "merged.txt")
+        git(self.repo, "commit", "-qm", "merge")
+        (self.repo / "merged.txt").unlink()
+        git(self.repo, "commit", "-qam", "drop")
+        with self.assertRaisesRegex(r.ScannerRejected, "history"):
+            self.snap()
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions and links")
+    def test_link_changes_and_shared_directories_on_restore(self):
+        # A tracked file replaced by a link is restored as a link and verified as one.
+        (self.repo / "app.txt").unlink()
+        (self.repo / "app.txt").symlink_to("draft.md")
+        self.snap()
+        staging = self.tmp / "staging"
+        h.restore(self.store, "dev-a", self.identities(), self.trust, staging)
+        clone = self.tmp / "clone"
+        git(self.tmp, "clone", "-q", str(self.remote), str(clone))
+        self.assertTrue(h.apply_repo(staging, "acct", "work/demo", clone)["verified"])
+        self.assertEqual(os.readlink(clone / "app.txt"), "draft.md")
+        # A directory that other accounts can change is never written into.
+        target = self.tmp / "target"
+        (target / ".config").mkdir(parents=True)
+        (target / ".config").chmod(0o777)
+        self.assertEqual(h.place(staging, {"acct": target})["conflicts"], ["acct/.config/tool/config.toml"])
+        self.assertFalse((target / ".config" / "tool").exists())
+        (target / ".config").chmod(0o700)
+        self.assertEqual(h.place(staging, {"acct": target})["conflicts"], [])
 
     def test_secret_content_is_refused(self):
         (self.home / "notes" / "key.txt").write_text(PRIVATE_MARKER + "\nAAAA\n")
@@ -401,6 +520,16 @@ class StoreTests(HostFixture):
             offsite.fetch(str(primary), self.tmp / "fetched-2", "dev-a", self.trust, seq=2)
         self.assertEqual(offsite.fetch(str(secondary), self.tmp / "fetched-3", "dev-a", self.trust, seq=2)["seq"], 2)
         self.assertEqual(h.restore(fetched, "dev-a", self.identities(), self.trust, self.tmp / "staging")["seq"], 3)
+        # A verified copy that later disappears from a mirror is copied again while it is still local...
+        (secondary / "index" / "dev-a" / "00000003.json").unlink()
+        self.assertEqual(offsite.push(self.store, str(secondary), "dev-a")["pushed"], [3])
+        # ...and reported when the local copy is already gone.
+        (secondary / "index" / "dev-a" / "00000002.json").unlink()
+        h.prune_local(self.store, "dev-a", 1, [str(secondary)], apply=True)
+        self.assertFalse(any((self.store / "objects" / "dev-a").glob("00000002-*")))
+        with self.assertRaisesRegex(offsite.TransferFailed, r"\[2\]"):
+            offsite.push(self.store, str(secondary), "dev-a")
+
     def test_requests_during_a_run_are_not_lost(self):
         trigger, status = self.tmp / "trigger", self.tmp / "status.json"
         trigger.mkdir()
@@ -419,7 +548,7 @@ class StoreTests(HostFixture):
         original = offsite.cycle
         offsite.cycle = fake_cycle
         try:
-            offsite.serve(definition)
+            offsite.serve(definition, min_gap=0)
         finally:
             offsite.cycle = original
         self.assertEqual(len(calls), 2)
@@ -433,7 +562,7 @@ class StoreTests(HostFixture):
         offsite.cycle = failing_cycle
         try:
             with self.assertRaises(h.BoundaryRefused):
-                offsite.serve(definition)
+                offsite.serve(definition, min_gap=0)
         finally:
             offsite.cycle = original
         self.assertEqual((json.loads(status.read_text())["ok"], json.loads(status.read_text())["error"]),

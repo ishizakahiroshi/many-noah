@@ -1,13 +1,37 @@
 #!/bin/sh
 # Install Many Noah from an offline kit built by scripts/make_kit.py.
-# Run as root on the target host: sh install.sh
-# Needs python3 (3.11 or later), sha256sum, tar and unzip support in Python.
+# Run as root on the target host with the kit fingerprint recorded when the kit
+# was built (the SHA-256 of SHA256SUMS), taken from a trusted place, not from
+# the kit itself:
+#   sha256sum SHA256SUMS        # compare with the recorded value first
+#   sh install.sh <fingerprint>
+# Needs python3 (3.11 or later), sha256sum and tar.
 set -eu
+[ $# -eq 1 ] || { echo "usage: sh install.sh <sha256 of SHA256SUMS>" >&2; exit 2; }
+expected=$1
+case "$expected" in
+  *[!0-9a-f]*|"") echo "the fingerprint is 64 lowercase hex digits" >&2; exit 2 ;;
+esac
+[ ${#expected} -eq 64 ] || { echo "the fingerprint is 64 lowercase hex digits" >&2; exit 2; }
 kit=$(cd "$(dirname "$0")" && pwd)
 prefix=${NOAH_PREFIX:-/opt/many-noah}
 bin=${NOAH_BIN:-/usr/local/bin/many-noah}
-py=$(command -v python3)
+py=$(command -v python3) || { echo "python3 is required" >&2; exit 1; }
+for value in "$prefix" "$bin" "$py"; do
+  case "$value" in
+    /*) ;;
+    *) echo "paths must be absolute" >&2; exit 2 ;;
+  esac
+  case "$value" in
+    *[!A-Za-z0-9/._-]*|*/../*|*/..|*//*) echo "unsupported characters in $value" >&2; exit 2 ;;
+  esac
+done
+case "$prefix" in
+  /|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib|/lib/*|/home|/root|/var) echo "choose a dedicated prefix" >&2; exit 2 ;;
+esac
 cd "$kit"
+actual=$(sha256sum SHA256SUMS | cut -d' ' -f1)
+[ "$actual" = "$expected" ] || { echo "kit fingerprint does not match; nothing was installed" >&2; exit 1; }
 sha256sum --check --quiet --strict SHA256SUMS
 "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
   echo "python3 3.11 or later is required" >&2; exit 1; }
