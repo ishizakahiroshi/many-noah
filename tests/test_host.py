@@ -189,6 +189,21 @@ class SnapshotRestoreTests(HostFixture):
         self.assertTrue(any(p.get("seq") == 3 for p in report["problems"]))
         self.assertEqual(h.restore(self.store, "dev-a", self.identities(), self.trust, self.tmp / "o")["seq"], 1)
 
+    def test_entries_after_retirement_are_not_accepted(self):
+        for text in ("# one\n", "# two\n", "# three after the host was declared lost\n"):
+            (self.home / "notes" / "plan.md").write_text(text)
+            self.snap()
+        retired = {"dev-a": {"key": self.signer.public_key(), "until_seq": 2}}
+        report = h.verify_store(self.store, "dev-a", retired)
+        self.assertEqual([g["status"] for g in report["generations"]], ["signed", "signed", "after-retirement"])
+        self.assertEqual(report["latest_restorable"], 2)
+        staging = self.tmp / "staging"
+        self.assertEqual(h.restore(self.store, "dev-a", self.identities(), retired, staging)["seq"], 2)
+        with self.assertRaises(h.Unverified):
+            h.restore(self.store, "dev-a", self.identities(), retired, self.tmp / "s3", seq=3)
+        with self.assertRaises(ValueError):
+            h.verify_store(self.store, "dev-a", {"dev-a": {"key": self.signer.public_key(), "until_seq": -1}})
+
     def test_unsafe_archive_members_are_refused(self):
         manifest = {"format": h.SNAPSHOT_FORMAT, "host": "dev-a", "seq": 1, "created": "x", "roots": ["acct"],
                     "files": [{"root": "acct", "path": "a.txt", "sha256": r.hash_bytes(b"a"), "size": 1, "mode": 0o600}],

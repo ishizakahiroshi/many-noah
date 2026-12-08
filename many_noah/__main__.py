@@ -51,12 +51,20 @@ def _trust(args):
     if args.trust_file:
         doc = json.loads(r.bounded_read(args.trust_file, 65536), object_pairs_hook=unique_fields)
         if not isinstance(doc, dict) or set(doc) != {"hosts"} or not isinstance(doc["hosts"], dict):
-            raise ValueError("trust file must be {\"hosts\": {name: \"ed25519:...\"}}")
+            raise ValueError("trust file must be {\"hosts\": {name: \"ed25519:...\" or {\"key\": ..., \"until_seq\": N}}}")
         trust.update(doc["hosts"])
     for item in args.trust or []:
         name, _, key = item.partition("=")
         trust[name] = key
-    return {name: h.parse_public(key) for name, key in trust.items()}
+    for item in getattr(args, "retired", None) or []:
+        name, _, seq = item.partition("=")
+        if name not in trust or not seq.isdecimal():
+            raise ValueError("--retired HOST=SEQ needs a trusted HOST")
+        key = trust[name]["key"] if isinstance(trust[name], dict) else trust[name]
+        trust[name] = {"key": key, "until_seq": int(seq)}
+    for name, value in trust.items():
+        h._trusted(trust, name)  # validate every entry up front
+    return trust
 
 
 def _write_secret(path, data):
@@ -112,6 +120,7 @@ def host_main(argv):
             sub.add_argument("--no-objects", action="store_true")
         sub.add_argument("--trust", action="append", help="HOST=ed25519:BASE64")
         sub.add_argument("--trust-file", type=Path)
+        sub.add_argument("--retired", action="append", help="HOST=SEQ: accept that host's entries only up to SEQ")
     sub = commands.add_parser("offsite-push")
     sub.add_argument("store", type=Path)
     sub.add_argument("remote")

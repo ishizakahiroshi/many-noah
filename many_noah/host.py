@@ -577,34 +577,42 @@ def _repo_state(collector, index, name, parts, scan_extra):
             "patch_sha256": hashlib.sha256(before).hexdigest(), "changed": changed, "untracked": untracked}
 
 
-def _gitleaks_version(executable):
-    out = subprocess.run([executable, "version"], capture_output=True, timeout=30, check=False).stdout.decode()
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
-    return tuple(int(x) for x in match.groups()) if match else (0, 0, 0)
+def _gitleaks_mode(executable):
+    """Pick the directory scan command and whether inline allow comments can be ignored.
+
+    Distribution builds may not report a version, so read the help text.
+    """
+    for command in (["dir"], ["detect", "--no-git", "--source"]):
+        result = subprocess.run([executable, command[0], "--help"], capture_output=True, timeout=30, check=False)
+        text = (result.stdout + result.stderr).decode("utf-8", "replace")
+        if result.returncode == 0 and "--report-path" in text:
+            return command, "--ignore-gitleaks-allow" in text
+    raise ValueError("unsupported gitleaks version")
 
 
 def scan_tree(directory, *, allow_unscanned=False):
     """Scan a staged copy. Returns the scanner used. Raises ScannerRejected with relative paths."""
+    executable = shutil.which("gitleaks")
+    command, ignores_allow = _gitleaks_mode(executable) if executable else (None, False)
+    # Without --ignore-gitleaks-allow, an inline allow comment could hide a
+    # finding, so such a file counts as a finding itself.
+    markers = _MARKERS if ignores_allow or not executable else re.compile(_MARKERS.pattern + rb"|gitleaks:allow")
     hits = set()
     for path in sorted(p for p in directory.rglob("*") if p.is_file()):
         with open(path, "rb") as stream:
             tail = b""
             while chunk := stream.read(1 << 20):
-                if _MARKERS.search(tail + chunk):
+                if markers.search(tail + chunk):
                     hits.add(path.relative_to(directory).as_posix())
                     break
                 tail = chunk[-64:]
-    executable = shutil.which("gitleaks")
     used = "builtin"
     if executable:
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS_")}
         with tempfile.TemporaryDirectory() as reports:
             report = Path(reports) / "report.json"
-            if _gitleaks_version(executable) >= (8, 19, 0):
-                args = [executable, "dir", str(directory)]
-            else:
-                args = [executable, "detect", "--no-git", "--source", str(directory)]
-            result = subprocess.run(args + ["--redact", "--ignore-gitleaks-allow", "--no-banner", "--exit-code", "7",
+            args = [executable, *command, str(directory)] + (["--ignore-gitleaks-allow"] if ignores_allow else [])
+            result = subprocess.run(args + ["--redact", "--no-banner", "--exit-code", "7",
                                             "--report-format", "json", "--report-path", str(report)],
                                     cwd=reports, env=env, timeout=600, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, check=False)
@@ -765,15 +773,25 @@ def _add_path(tar, name, path):
 # Store verification and restore ---------------------------------------------------------
 
 def _trusted(trust, host):
-    key = trust.get(host) if trust else None
-    return parse_public(key) if isinstance(key, str) else key
+    """Return (public key, last accepted seq or None) for a host.
+
+    A trust value is a key, or {"key": key, "until_seq": N} for a host that was
+    lost or retired: entries it might sign later are not accepted.
+    """
+    value = trust.get(host) if trust else None
+    until = None
+    if isinstance(value, dict):
+        if set(value) != {"key", "until_seq"} or type(value["until_seq"]) is not int or value["until_seq"] < 0:
+            raise ValueError("trust entry must be {\"key\": ..., \"until_seq\": N}")
+        value, until = value["key"], value["until_seq"]
+    return (parse_public(value) if isinstance(value, str) else value), until
 
 
 def verify_store(store, host, trust, *, check_objects=True):
     """Report every generation of one host and the newest restorable one."""
     store = Path(store)
     identifier(host)
-    key = _trusted(trust, host)
+    key, until = _trusted(trust, host)
     directory = _index_dir(store, host)
     entries = {}
     problems = []
@@ -790,7 +808,7 @@ def verify_store(store, host, trust, *, check_objects=True):
                 status = "unverified"
             else:
                 key.verify(base64.b64decode(signature, validate=True), b"noah-index/v1\n" + _canonical(entry))
-                status = "signed"
+                status = "signed" if until is None or seq <= until else "after-retirement"
             entries[seq] = {"entry": entry, "status": status, "hash": entry_hash(entry)}
         except (Unverified, ValueError, InvalidSignature, OSError) as error:
             problems.append({"seq": seq, "problem": "signature" if isinstance(error, InvalidSignature) else str(error)})
@@ -827,7 +845,7 @@ def restore(store, host, identities, trust, out, *, seq=None, grant=None, limit=
     started = time.monotonic()
     store = Path(store)
     out = Path(out)
-    key = _trusted(trust, host)
+    key, _ = _trusted(trust, host)
     if key is None:
         raise Unverified("a pinned host signing key is required to restore")
     report = verify_store(store, host, trust, check_objects=False)
