@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -400,6 +401,44 @@ class StoreTests(HostFixture):
             offsite.fetch(str(primary), self.tmp / "fetched-2", "dev-a", self.trust, seq=2)
         self.assertEqual(offsite.fetch(str(secondary), self.tmp / "fetched-3", "dev-a", self.trust, seq=2)["seq"], 2)
         self.assertEqual(h.restore(fetched, "dev-a", self.identities(), self.trust, self.tmp / "staging")["seq"], 3)
+    def test_requests_during_a_run_are_not_lost(self):
+        trigger, status = self.tmp / "trigger", self.tmp / "status.json"
+        trigger.mkdir()
+        request = trigger / "request"
+        request.write_text("")
+        definition = self.definition(system={"user": "dev", "trigger_dir": str(trigger), "status_path": str(status)})
+        calls = []
+
+        def fake_cycle(_definition, allow_unscanned=False):
+            calls.append(1)
+            if len(calls) == 1:  # a request arrives while the first run is active
+                time.sleep(0.05)
+                request.write_text("1\n")
+            return {"ok": True, "snapshot": {"seq": len(calls)}, "remotes": {"abc": {"verified": True}}}
+
+        original = offsite.cycle
+        offsite.cycle = fake_cycle
+        try:
+            offsite.serve(definition)
+        finally:
+            offsite.cycle = original
+        self.assertEqual(len(calls), 2)
+        published = json.loads(status.read_text())
+        self.assertEqual((published["seq"], published["ok"], published["remotes"]), (2, True, {"abc": "verified"}))
+        self.assertEqual(published["covers_request_ns"], os.stat(request).st_mtime_ns)
+
+        def failing_cycle(_definition, allow_unscanned=False):
+            raise h.BoundaryRefused("x")
+
+        offsite.cycle = failing_cycle
+        try:
+            with self.assertRaises(h.BoundaryRefused):
+                offsite.serve(definition)
+        finally:
+            offsite.cycle = original
+        self.assertEqual((json.loads(status.read_text())["ok"], json.loads(status.read_text())["error"]),
+                         (False, "BoundaryRefused"))
+
     def test_remote_names_cannot_carry_credentials(self):
         for bad in (":s3,access_key_id=x:bucket", "r2,secret=x:bucket", "r2:bucket?x=1"):
             with self.assertRaises(ValueError, msg=bad):

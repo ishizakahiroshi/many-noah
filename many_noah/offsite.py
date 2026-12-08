@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from . import host as h
@@ -136,4 +137,51 @@ def cycle(definition, *, allow_unscanned=False):
         keep = h.PROFILES[definition["profile"]]["local_generations"]
         result["pruned"] = h.prune_local(store, definition["host"], keep, remotes, apply=True)
     result["ok"] = all("error" not in r for r in result["remotes"].values())
+    return result
+
+
+def _request_mark(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def _write_status(path, status):
+    path = Path(path)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
+    tmp.chmod(0o644)
+    os.replace(tmp, path)
+
+
+def serve(definition, *, allow_unscanned=False, max_runs=3):
+    """Run cycles until no request arrived during the last one, and publish a status file.
+
+    A request written while a run is active would otherwise be lost, because a
+    path unit does not queue changes made while its service runs. The status
+    file holds times, sequence numbers and remote ids only, and is readable by
+    the work account so that `request-snapshot --wait` can confirm its request.
+    """
+    system = definition.get("system") or {}
+    request = Path(system.get("trigger_dir", "/var/lib/many-noah/trigger")) / "request"
+    status_path = Path(system.get("status_path", "/var/lib/many-noah/status.json"))
+    result = None
+    for _ in range(max_runs):
+        mark = _request_mark(request)
+        started = time.time()
+        try:
+            result = cycle(definition, allow_unscanned=allow_unscanned)
+        except Exception as error:
+            _write_status(status_path, {"format": "noah-status/v1", "host": definition["host"], "covers_request_ns": mark,
+                                        "started": started, "finished": time.time(), "ok": False,
+                                        "error": type(error).__name__, "seq": None})
+            raise
+        _write_status(status_path, {"format": "noah-status/v1", "host": definition["host"], "covers_request_ns": mark,
+                                    "started": started, "finished": time.time(), "ok": result["ok"], "error": None,
+                                    "seq": result["snapshot"]["seq"],
+                                    "remotes": {k: ("verified" if "error" not in v else "failed")
+                                                for k, v in result["remotes"].items()}})
+        if _request_mark(request) == mark:
+            break
     return result

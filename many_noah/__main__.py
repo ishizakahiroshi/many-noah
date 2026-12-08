@@ -102,6 +102,8 @@ def host_main(argv):
             sub.add_argument("--signing-key", type=Path, required=True)
     sub = commands.add_parser("request-snapshot")
     sub.add_argument("--trigger-dir", type=Path, default=Path("/var/lib/many-noah/trigger"))
+    sub.add_argument("--status", type=Path, default=Path("/var/lib/many-noah/status.json"))
+    sub.add_argument("--wait", type=int, default=0, help="seconds to wait for a run that covers this request")
     for name in ("store-verify", "offsite-fetch", "restore-host"):
         sub = commands.add_parser(name)
         if name == "offsite-fetch":
@@ -204,13 +206,13 @@ def _run_host(a):
         return h.check_profile(a.profile, h.observe_host(tuple(a.path or ["/"])))
     if a.cmd == "request-snapshot":
         from . import system
-        return system.request_snapshot(a.trigger_dir)
+        return system.request_snapshot(a.trigger_dir, a.status, a.wait)
     if a.cmd in ("host-plan", "host-apply", "host-cycle", "snapshot"):
         definition = _host_definition(a.definition)
         if a.cmd == "snapshot":
             return h.snapshot(definition, a.store, h.load_signing_key(a.signing_key), allow_unscanned=a.allow_unscanned)
         if a.cmd == "host-cycle":
-            return offsite.cycle(definition, allow_unscanned=a.allow_unscanned)
+            return offsite.serve(definition, allow_unscanned=a.allow_unscanned)
         from . import system
         return system.plan(definition) if a.cmd == "host-plan" else system.apply(definition, skip=a.skip)
     if a.cmd == "store-verify":

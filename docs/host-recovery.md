@@ -92,7 +92,7 @@ All host commands print one JSON object on standard output. On failure they prin
 | `host-apply DEF [--skip STEP]` | root | Packages, work account (refused if it is in an administrative group), swap, slice and journal limits, store and signing key, snapshot units. Prints the signing public key |
 | `snapshot DEF --store S --signing-key K [--allow-unscanned]` | root | Seals one generation |
 | `host-cycle DEF` | root (the service) | Snapshot, copy to every remote, prune local objects verified everywhere. `ok` is false if a remote failed; that copy stays pending |
-| `request-snapshot` | work account | Asks the service for a run |
+| `request-snapshot [--wait SECONDS]` | work account | Asks the service for a run. With `--wait`, returns after a run that started after the request has finished, with its `ok`, `seq` and per-remote result from the public status file `/var/lib/many-noah/status.json` |
 | `store-verify STORE HOST --trust ...` | anyone | Every generation with signature, chain and object status, gaps, problems and the newest restorable |
 | `offsite-push STORE REMOTE HOST` | root | Copies pending generations and verifies them by downloading them again |
 | `offsite-fetch REMOTE DEST HOST --trust ... [--seq N]` | restorer | Downloads the index and the newest generation whose object verifies |
@@ -119,7 +119,7 @@ A generation counts as saved off-site only when `offsite-push` (or `host-cycle`)
 
 ### Keep it protected
 
-The timer runs `host-cycle` at the profile's interval, and the work account can call `many-noah request-snapshot` after a configuration change or at the end of a task. Check `store-verify` against each mirror from the owner's side now and then. A failed remote copy stays pending and is retried on the next cycle.
+The timer runs `host-cycle` at the profile's interval, and the work account can call `many-noah request-snapshot --wait 300` after a configuration change or at the end of a task. A request made while a run is active is served by another run right after it. The status file holds times, sequence numbers and remote ids only. Check `store-verify` against each mirror from the owner's side now and then. A failed remote copy stays pending and is retried on the next cycle.
 
 ### Replace a lost host
 

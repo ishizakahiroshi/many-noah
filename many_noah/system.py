@@ -21,6 +21,7 @@ ADMIN_GROUPS = {"root", "sudo", "admin", "wheel", "adm", "docker", "lxd", "libvi
 STEPS = ("packages", "user", "swap", "limits", "journal", "store", "units")
 DEFAULTS = {"store": "/var/lib/many-noah/store", "signing_key": "/etc/many-noah/host.sign",
             "definition_path": "/etc/many-noah/host.json", "trigger_dir": "/var/lib/many-noah/trigger",
+            "status_path": "/var/lib/many-noah/status.json",
             "noah_command": "/usr/local/bin/many-noah", "packages": ["git", "rclone", "gitleaks"], "remotes": []}
 _USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
@@ -38,7 +39,7 @@ def parse_system(definition):
     if not isinstance(system["packages"], list) or len(system["packages"]) > 64 or not all(
             isinstance(p, str) and _PACKAGE.fullmatch(p) for p in system["packages"]):
         raise ValueError("invalid package list")
-    for key in ("store", "signing_key", "definition_path", "trigger_dir", "noah_command"):
+    for key in ("store", "signing_key", "definition_path", "trigger_dir", "status_path", "noah_command"):
         value = system[key]
         if not isinstance(value, str) or not value.startswith("/") or ".." in value.split("/") or not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
             raise ValueError("invalid system path")
@@ -283,8 +284,14 @@ def apply(definition, *, skip=()):
     return report
 
 
-def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"]):
-    """Ask the root-owned snapshot service for a run. The caller needs no other privilege."""
+def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"], status_path=DEFAULTS["status_path"], wait=0):
+    """Ask the root-owned snapshot service for a run. The caller needs no other privilege.
+
+    With wait > 0, poll the public status file until a run that started after
+    this request has finished, and report its outcome.
+    """
+    import json
+    import time
     request = Path(trigger_dir) / "request"
     fd = os.open(request, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -292,6 +299,18 @@ def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"]):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0:
             raise ValueError("unexpected request file; rerun host-apply")
         os.write(fd, b"1\n")
+        mark = os.fstat(fd).st_mtime_ns
     finally:
         os.close(fd)
-    return {"requested": True}
+    if wait <= 0:
+        return {"requested": True}
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            status = json.loads(Path(status_path).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            status = None
+        if status and status.get("covers_request_ns", 0) >= mark:
+            return {"requested": True, "completed": True, "ok": bool(status.get("ok")), "status": status}
+        time.sleep(1)
+    return {"requested": True, "completed": False, "ok": False}
