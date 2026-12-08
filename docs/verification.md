@@ -55,6 +55,31 @@ A fresh Ubuntu guest with 1 GiB of configured RAM, no swap and no external NIC i
 
 The new receiver passed independent restart, wrong-key, queue-capacity, concurrent promotion and authenticated duplicate-delivery checks. The real kinko CLI contract passed in an isolated environment pointing at the revised package. A rerun of the local Iris recovery returned the saved request, generation and lease in 3.875 s, rejected the superseded synthetic credential and old heartbeat, and allowed only the replacement's update.
 
+## Host loss drill, 2026-12-08
+
+Two disposable WSL 2 distributions, each imported from the official Ubuntu 24.04 WSL image (`8251e27f…`), stood in for hosts from different providers. Host A used profile `4g`, host B `1g`; `host-apply` skipped its swap step because WSL manages swap. Two local directories stood in for the copy-only mirrors and a shared directory for the Git host. All data was synthetic. The final run used the offline kit built from `5454bdb`.
+
+| Step | Result |
+|---|---|
+| Kit with a wrong fingerprint, on A and on B | Refused, nothing installed |
+| Work account on A | Could not read the signing key, list or write the store, read another account's home or root's home, replace the request file or use sudo. It could append a request |
+| Snapshots refused on A | A denied path, an unexcluded `.env` and a private key block in a note each failed with no generation |
+| Two generations on A | Each verified on both mirrors. Largest process during a snapshot: 33,976 KiB RSS |
+| 75 s without requests | Run counter unchanged (6 → 6) |
+| Loss | A unregistered and the primary mirror made unavailable. The last checkpoint was 80.9 s old, including the 75 s idle check |
+| B built, `host-apply` done | 19.1 s and 38.9 s after loss |
+| Fetch | Primary refused with 5; secondary fetched generation 2 of 2 at 39.5 s |
+| Restore with `--min-seq 2` and a grant to the work account | 58 ms, generation 2, nothing missing |
+| Place and apply | Root placed its root; root was refused (7) when placing into the work account's home; the work account placed 3 files and `apply-repo` verified HEAD, the changed file and the untracked file |
+| Representative task on B | Passed 40.992 s after loss |
+| Comparison | Hashes of the selected files, the HEAD commit and `git status` matched A at its last checkpoint. The edit made after it was absent |
+| Work account on B | Could not read the other root's staging part, the full manifest, the staging directory, the identity directory or the signing key |
+| `store-verify` of the surviving mirror | `ok`, 2 of 2 generations, 3,999 bytes |
+| B protects itself | With the primary mirror still offline, `ok` false with that copy pending; after it returned, both verified |
+| Linux tests on B | As root, the 31 host tests passed. As the work account, all host tests passed; 10 receiver tests (`receive` and its acknowledgements) failed with Ubuntu's packaged gitleaks 8.18 |
+
+Earlier runs of the same drill on intermediate revisions took 42.737 s, 42.367 s and 43.751 s from loss to the passing task. One of them exposed a request confirmed by the previous run after the guest clock stepped back about two seconds; requests are now confirmed by counters and sizes (`5454bdb`). WSL is not a VPS: provider provisioning, the network path to object storage and Drive, and real data volumes remain to be measured. Consecutive requests wait for the one-minute minimum gap, which is why each refusal check took about 57 s.
+
 ## Distribution inputs
 
 The Windows test environment used the locked cryptography 49.0.0, cffi 2.1.1 and pycparser 3.12. The installed wheel metadata declared Apache-2.0 OR BSD-3-Clause, MIT-0 and BSD-3-Clause respectively. The cryptography wheel included OpenSSL 4.0.1 and a software bill of materials for 39 Rust components. Review the exact wheel for each platform prior to redistribution. Git and gitleaks are operator-installed tools. The repository does not redistribute them or the vendor CLI. The project's own license is MIT.
