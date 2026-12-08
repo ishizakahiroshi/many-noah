@@ -15,7 +15,7 @@ The operating system, packages, caches and anything that can be downloaded again
 
 | Item | Where it lives | Purpose |
 |---|---|---|
-| Recovery identity (`AGE-SECRET-KEY-1...`) | The owner's trusted machine and an offline copy. Never on a host | Opens snapshots. Any standard age tool can use it |
+| Recovery identity (`AGE-SECRET-KEY-1...`) | The owner's trusted machine and an offline copy. On a host only while `restore-host` runs, removed right after | Opens snapshots. Any standard age tool can use it |
 | Recipient (`age1...`) | The host definition | Seals snapshots. Public |
 | Host signing key | `/etc/many-noah/host.sign`, root-only, on the host | Signs each index entry |
 | Host public key (`ed25519:...`) | The owner's trust file | Restore accepts only entries that verify against it |
