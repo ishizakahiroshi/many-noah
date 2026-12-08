@@ -822,7 +822,7 @@ def verify_store(store, host, trust, *, check_objects=True):
 _MEMBER = re.compile(r"(noah/snapshot\.json|files/[a-z][a-z0-9-]{0,47}/.+|repos/\d{1,2}/(worktree\.patch|history\.bundle|untracked/.+))")
 
 
-def restore(store, host, identities, trust, out, *, seq=None, limit=HARD_LIMITS["max_total_bytes"]):
+def restore(store, host, identities, trust, out, *, seq=None, grant=None, limit=HARD_LIMITS["max_total_bytes"]):
     """Verify one generation and unpack it into an empty staging directory."""
     started = time.monotonic()
     store = Path(store)
@@ -860,13 +860,47 @@ def restore(store, host, identities, trust, out, *, seq=None, limit=HARD_LIMITS[
         manifest = _extract(archive, out, limit)
     if manifest["host"] != host or manifest["seq"] != chosen or manifest["created"] != entry["created"]:
         raise Unverified("snapshot does not match its index entry")
+    granted = _grant(out, manifest, grant or {})
     fell_back = report["latest"] if seq is None and report["latest"] != chosen else None
     return {"host": host, "seq": chosen, "created": entry["created"], "fell_back_from": fell_back,
             "skipped_generations": skipped, "index_problems": len(report["problems"]),
             "files": len(manifest["files"]), "repos": [{"root": r["root"], "path": r["path"], "head": r["head"],
                                                         "branch": r["branch"]} for r in manifest["repos"]],
-            "roots": manifest["roots"], "missing_generations": report["missing"],
+            "roots": manifest["roots"], "granted": granted, "missing_generations": report["missing"],
             "elapsed_ms": round((time.monotonic() - started) * 1000)}
+
+
+def _grant(out, manifest, grant):
+    """Hand the verified parts of one root to the account that will place them.
+
+    The staging directory stays root-owned. Granted subtrees become readable
+    only by their account, so each owner places its own files.
+    """
+    if not grant:
+        return {}
+    if os.name == "nt" or os.geteuid() != 0:
+        raise PermissionError("granting staged roots needs root on a POSIX host")
+    import pwd
+    unknown = set(grant) - set(manifest["roots"])
+    if unknown:
+        raise ValueError("granted root is not in the snapshot")
+    out.chmod(0o711)
+    (out / "noah").chmod(0o711)
+    (out / "noah" / "snapshot.json").chmod(0o644)
+    granted = {}
+    for name, user in grant.items():
+        record = pwd.getpwnam(user)
+        if record.pw_uid == 0:
+            raise ValueError("grant to root is unnecessary")
+        subtrees = [out / "files" / name] + [out / "repos" / str(r["index"]) for r in manifest["repos"] if r["root"] == name]
+        for subtree in subtrees:
+            if not subtree.exists():
+                continue
+            subtree.parent.chmod(0o711)
+            for path in [subtree, *subtree.rglob("*")]:
+                os.lchown(path, record.pw_uid, record.pw_gid)
+        granted[name] = user
+    return granted
 
 
 def _expected_members(manifest):
@@ -885,6 +919,18 @@ def _expected_members(manifest):
     return expected
 
 
+def _private_parents(base, parts):
+    current = base
+    for part in parts:
+        current = current / part
+        try:
+            current.mkdir(mode=0o700)
+        except FileExistsError:
+            if current.is_symlink() or not current.is_dir():
+                raise Unverified("unexpected entry in staging") from None
+    return current
+
+
 def _extract(archive, out, limit):
     total = 0
     seen = set()
@@ -896,8 +942,8 @@ def _extract(archive, out, limit):
         if manifest.get("format") != SNAPSHOT_FORMAT:
             raise Unverified("unsupported snapshot format")
         expected = _expected_members(manifest)
-        (out / "noah").mkdir()
-        (out / "noah" / "snapshot.json").write_bytes(_canonical(manifest))
+        _private_parents(out, ["noah"])
+        _write_new(out / "noah" / "snapshot.json", io.BytesIO(_canonical(manifest)))
         while (member := tar.next()) is not None:
             name = member.name
             if not member.isreg() or not _MEMBER.fullmatch(name) or name not in expected or name in seen:
@@ -907,25 +953,58 @@ def _extract(archive, out, limit):
             total += member.size
             if total > limit:
                 raise CapacityReached("archive exceeds the restore limit")
-            target = out.joinpath(*name.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            digest = hashlib.sha256()
-            with tar.extractfile(member) as source, open(target, "xb") as sink:
-                while chunk := source.read(1 << 20):
-                    digest.update(chunk)
-                    sink.write(chunk)
-            if expected[name] is not None and digest.hexdigest() != expected[name]:
+            parts = name.split("/")
+            directory = _private_parents(out, parts[:-1])
+            with tar.extractfile(member) as source:
+                digest = _write_new(directory / parts[-1], source)
+            if expected[name] is not None and digest != expected[name]:
                 raise Unverified("archive member digest mismatch")
         if set(expected) != seen:
             raise Unverified("archive is missing members")
     return manifest
 
 
+def _write_new(path, source, mode=0o600):
+    """Create a new file (never through a link) and return the SHA-256 of what was written."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(path, flags, mode), "wb") as sink:
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+            sink.write(chunk)
+        sink.flush()
+        os.fsync(sink.fileno())
+    return digest.hexdigest()
+
+
 def _manifest(staging):
     return json.loads(bounded_read(Path(staging) / "noah" / "snapshot.json", 16 * MIB), object_pairs_hook=_unique)
 
 
-def _write_restored(source, target, mode, replace, owner):
+def _require_owner(path):
+    """Writers act as the owner of the destination, so a link cannot redirect a privileged write."""
+    try:
+        info = Path(path).lstat()
+    except FileNotFoundError:
+        raise ValueError("destination root does not exist; create it as its owner first") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise BoundaryRefused("destination root must be a plain directory")
+    if os.name != "nt" and info.st_uid != os.geteuid():
+        raise BoundaryRefused("run this step as the owner of the destination")
+
+
+def _write_restored(source, root, parts, mode, replace):
+    target = root.joinpath(*parts)
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            current.mkdir(mode=0o700)
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return "conflict"
     if target.exists() or target.is_symlink():
         if target.is_symlink() or not target.is_file():
             return "conflict"
@@ -934,76 +1013,63 @@ def _write_restored(source, target, mode, replace, owner):
         if not replace:
             return "conflict"
         backup = target.with_name(target.name + ".noah-prev")
-        if backup.exists():
+        if backup.exists() or backup.is_symlink():
             return "conflict"
         os.replace(target, backup)
-    missing = []
-    parent = target.parent
-    while not parent.exists():
-        missing.append(parent)
-        parent = parent.parent
-    for directory in reversed(missing):
-        directory.mkdir(mode=0o700)
-        if owner:
-            os.chown(directory, owner[0], owner[1])
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
-        with open(source, "rb") as stream:
-            shutil.copyfileobj(stream, tmp)
-    tmp_path = Path(tmp.name)
-    if os.name != "nt":
-        tmp_path.chmod(mode & 0o777)
-        if owner:
-            os.chown(tmp_path, owner[0], owner[1])
+    tmp = target.with_name(f".{target.name}.noah-{os.getpid()}")
+    with open(source, "rb") as stream:
+        _write_new(tmp, stream, mode & 0o777 if os.name != "nt" else 0o600)
     try:
-        os.link(tmp_path, target)
+        os.link(tmp, target)
     except FileExistsError:
-        tmp_path.unlink()
         return "conflict"
-    tmp_path.unlink()
+    finally:
+        tmp.unlink()
     return "written"
 
 
-def _owner(name):
-    if not name:
-        return None
-    if os.name == "nt":
-        raise ValueError("--chown is supported on POSIX hosts only")
-    import pwd
-    record = pwd.getpwnam(name)
-    return record.pw_uid, record.pw_gid
+def place(staging, mapping, *, replace=False, dry_run=False):
+    """Copy restored files of the mapped roots. Run as the owner of each destination root.
 
-
-def place(staging, mapping, *, replace=False, dry_run=False, chown=None):
-    """Copy restored files into mapped roots. Existing different files are left alone unless replace is set."""
+    Existing different files are left alone unless replace is set, which keeps
+    the previous file as <name>.noah-prev. Roots without a mapping are skipped
+    and listed so that their owner can place them.
+    """
     staging = Path(staging)
     manifest = _manifest(staging)
-    owner = _owner(chown)
-    missing = sorted({f["root"] for f in manifest["files"]} - set(mapping))
-    if missing:
-        raise ValueError("map every restored root: " + ", ".join(missing))
+    unknown = set(mapping) - set(manifest["roots"])
+    if unknown:
+        raise ValueError("mapped root is not in the snapshot")
+    for name in mapping:
+        _require_owner(mapping[name])
     results = {"written": 0, "same": 0, "conflict": 0}
     conflicts = []
     for item in manifest["files"]:
+        if item["root"] not in mapping:
+            continue
         parts = relpath(item["path"])
         if credential_rule(parts):
             raise BoundaryRefused("restored file matches a credential rule")
-        target = Path(mapping[item["root"]]).joinpath(*parts)
+        root = Path(mapping[item["root"]])
+        target = root.joinpath(*parts)
         source = staging / "files" / item["root"] / Path(*parts)
         if dry_run:
             state = "same" if target.is_file() and sha256_file(target) == item["sha256"] else (
-                "conflict" if target.exists() else "written")
+                "conflict" if target.exists() or target.is_symlink() else "written")
         else:
-            state = _write_restored(source, target, item["mode"], replace, owner)
+            state = _write_restored(source, root, parts, item["mode"], replace)
         results[state] += 1
         if state == "conflict":
             conflicts.append(f"{item['root']}/{item['path']}")
-    return {"dry_run": dry_run, **results, "conflicts": conflicts[:50]}
+    skipped = sorted({f["root"] for f in manifest["files"]} - set(mapping))
+    return {"dry_run": dry_run, **results, "conflicts": conflicts[:50], "unmapped_roots": skipped}
 
 
 def apply_repo(staging, root, path, clone, *, allow_other_remote=False):
-    """Recreate a captured working copy inside an operator-provided clean clone."""
+    """Recreate a captured working copy inside a clean clone. Run as the owner of the clone."""
     staging = Path(staging)
     clone = Path(clone)
+    _require_owner(clone)
     manifest = _manifest(staging)
     matches = [r for r in manifest["repos"] if r["root"] == root and r["path"] == path]
     if len(matches) != 1:
@@ -1035,6 +1101,8 @@ def apply_repo(staging, root, path, clone, *, allow_other_remote=False):
             _git(clone, ["branch", "--quiet", "--set-upstream-to", repo["upstream"]["ref"]])
     else:
         _git(clone, ["checkout", "--quiet", "--detach", repo["head"]])
+    for ref in _git(clone, ["for-each-ref", "--format=%(refname)", "refs/noah-restore/"])[0].decode().split():
+        _git(clone, ["update-ref", "-d", ref])
     patch = base / "worktree.patch"
     if patch.stat().st_size:
         _git(clone, ["apply", "--check", "--binary", "--whitespace=nowarn", str(patch.resolve())])
@@ -1044,7 +1112,7 @@ def apply_repo(staging, root, path, clone, *, allow_other_remote=False):
         target = clone.joinpath(*parts)
         if target.exists() or target.is_symlink():
             raise ValueError("untracked file already exists in the clone")
-        state = _write_restored(base / "untracked" / Path(*parts), target, item["mode"], False, None)
+        state = _write_restored(base / "untracked" / Path(*parts), clone, parts, item["mode"], False)
         if state != "written":
             raise ValueError("could not restore an untracked file")
     mismatched = []

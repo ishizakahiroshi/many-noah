@@ -232,23 +232,33 @@ def apply(definition, *, skip=()):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chown(directory, 0, 0)
             directory.chmod(0o700)
+        # Only root can create or replace entries in the trigger directory. The
+        # work account may write to the root-owned request file through its
+        # group, which is all the path unit watches for.
         trigger = Path(system["trigger_dir"])
         trigger.mkdir(parents=True, exist_ok=True)
-        os.chown(trigger, 0, account[0].pw_gid)
-        trigger.chmod(0o770)
-        # The work account can replace entries in this directory. Never follow
-        # a link here: recreate anything that is not a plain file.
+        info = trigger.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("trigger path is not a directory")
+        os.chown(trigger, 0, 0)
+        trigger.chmod(0o755)
         request = trigger / "request"
         try:
             info = request.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                request.unlink()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0:
+                request.unlink()  # left by an earlier layout; the directory is no longer writable by others
         except FileNotFoundError:
             pass
-        fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            os.fchown(fd, account[0].pw_uid, account[0].pw_gid)
-            os.fchmod(fd, 0o600)
+            fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            fd = os.open(request, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_uid != 0:
+                raise ValueError("unexpected request file")
+            os.fchown(fd, 0, account[0].pw_gid)
+            os.fchmod(fd, 0o620)
         finally:
             os.close(fd)
         key_path = Path(system["signing_key"])
@@ -276,6 +286,12 @@ def apply(definition, *, skip=()):
 def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"]):
     """Ask the root-owned snapshot service for a run. The caller needs no other privilege."""
     request = Path(trigger_dir) / "request"
-    with open(request, "w", encoding="ascii") as stream:
-        stream.write(str(os.getpid()) + "\n")
+    fd = os.open(request, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0:
+            raise ValueError("unexpected request file; rerun host-apply")
+        os.write(fd, b"1\n")
+    finally:
+        os.close(fd)
     return {"requested": True}

@@ -105,6 +105,7 @@ def host_main(argv):
         if name == "restore-host":
             sub.add_argument("out", type=Path)
             sub.add_argument("--identity", type=Path, required=True)
+            sub.add_argument("--grant", action="append", default=[], help="ROOT=USER: hand that root's files to USER")
         if name != "store-verify":
             sub.add_argument("--seq", type=int)
         else:
@@ -120,7 +121,6 @@ def host_main(argv):
     sub.add_argument("--map", action="append", required=True, help="ROOT=/absolute/path")
     sub.add_argument("--replace", action="store_true")
     sub.add_argument("--dry-run", action="store_true")
-    sub.add_argument("--chown")
     sub = commands.add_parser("apply-repo")
     sub.add_argument("staging", type=Path)
     sub.add_argument("root")
@@ -211,7 +211,8 @@ def _run_host(a):
         return offsite.fetch(a.remote, a.dest, a.host, _trust(a), seq=a.seq)
     if a.cmd == "restore-host":
         identities = agefmt.parse_identities(r.bounded_read(a.identity, 65536).decode("ascii"))
-        return h.restore(a.store, a.host, identities, _trust(a), a.out, seq=a.seq)
+        grant = dict(item.partition("=")[::2] for item in a.grant)
+        return h.restore(a.store, a.host, identities, _trust(a), a.out, seq=a.seq, grant=grant)
     if a.cmd == "place":
         mapping = {}
         for item in a.map:
@@ -219,7 +220,7 @@ def _run_host(a):
             if not path or not Path(path).is_absolute() or name in mapping:
                 raise ValueError("expected ROOT=/absolute/path once per root")
             mapping[name] = Path(path)
-        return h.place(a.staging, mapping, replace=a.replace, dry_run=a.dry_run, chown=a.chown)
+        return h.place(a.staging, mapping, replace=a.replace, dry_run=a.dry_run)
     if a.cmd == "apply-repo":
         return h.apply_repo(a.staging, a.root, a.path, a.clone, allow_other_remote=a.allow_other_remote)
     if a.cmd == "store-prune":

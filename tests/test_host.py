@@ -125,6 +125,8 @@ class SnapshotRestoreTests(HostFixture):
         restored = h.restore(mirror, "dev-a", self.identities(), self.trust, staging)
         self.assertEqual((restored["seq"], restored["fell_back_from"]), (2, None))
         new_home, new_etc = self.tmp / "new" / "acct", self.tmp / "new" / "etc"
+        new_home.mkdir(parents=True)
+        new_etc.mkdir()
         placed = h.place(staging, {"acct": new_home, "etc": new_etc})
         self.assertEqual((placed["written"], placed["conflict"]), (3, 0))
         self.assertEqual((new_home / "notes" / "plan.md").read_text(), "# plan v2\n")
@@ -276,10 +278,11 @@ class BoundaryTests(HostFixture):
         target = self.tmp / "target"
         (target / ".config" / "tool").mkdir(parents=True)
         (target / ".config" / "tool" / "config.toml").write_text("theme = 'light'\n")
+        (self.tmp / "target-etc").mkdir()
         mapping = {"acct": target, "etc": self.tmp / "target-etc"}
         dry = h.place(staging, mapping, dry_run=True)
         self.assertEqual((dry["conflict"], dry["written"]), (1, 2))
-        self.assertFalse((self.tmp / "target-etc").exists())
+        self.assertEqual(list((self.tmp / "target-etc").iterdir()), [])
         self.assertEqual(h.place(staging, mapping)["conflicts"], ["acct/.config/tool/config.toml"])
         self.assertEqual((target / ".config" / "tool" / "config.toml").read_text(), "theme = 'light'\n")
         self.assertEqual(h.place(staging, mapping, replace=True)["written"], 1)
@@ -293,8 +296,27 @@ class BoundaryTests(HostFixture):
         git(clone, "remote", "set-url", "origin", "https://example.invalid/other.git")
         with self.assertRaises(h.BoundaryRefused):
             h.apply_repo(staging, "acct", "work/demo", clone)
+        self.assertEqual(h.place(staging, {"acct": target})["unmapped_roots"], ["etc"])
         with self.assertRaises(ValueError):
-            h.place(staging, {"acct": target})
+            h.place(staging, {"nope": target})
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            h.place(staging, {"acct": self.tmp / "missing-root"})
+
+    def test_place_never_writes_through_links(self):
+        if not can_symlink(self.tmp):
+            self.skipTest("symbolic links need extra privileges on this system")
+        self.snap()
+        staging = self.tmp / "staging"
+        h.restore(self.store, "dev-a", self.identities(), self.trust, staging)
+        target, elsewhere = self.tmp / "target", self.tmp / "elsewhere"
+        target.mkdir()
+        elsewhere.mkdir()
+        (target / ".config").symlink_to(elsewhere, target_is_directory=True)
+        result = h.place(staging, {"acct": target})
+        self.assertEqual(result["conflicts"], ["acct/.config/tool/config.toml"])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        with self.assertRaises(h.BoundaryRefused):
+            h.place(staging, {"acct": target / ".config"})
 
 
 class StoreTests(HostFixture):
