@@ -31,6 +31,10 @@ python scripts/recovery_drill.py
 
 The drill creates disposable workspaces, saves an unfinished text change, takes the source worker and primary vault out of use, and restores from an independent encrypted generation. Its JSON gives the age of the checkpoint at simulated loss and the elapsed time to a verified replacement checkout. The [acceptance record](docs/verification.md) gives the measured results and deployment limits.
 
+## Replace a whole host
+
+[Host recovery](docs/host-recovery.md) keeps a host's selected configuration, data and Git work in a plain directory store that any copy-only tool can mirror, for example to object storage and a synced folder. Snapshots are standard age files sealed to the owner's key, which never lives on a host, and every generation has a signed, hash-chained index entry. A clean host from any provider is prepared with `host-apply`, restored with `offsite-fetch`, `restore-host`, `place` and `apply-repo`, and installs Noah from an offline kit. Size profiles cover 1, 2 and 4 GB machines.
+
 ## Deploy
 
 The [first external worker rehearsal](docs/first-deployment.md) covers the Oracle capacity and cost checks, Windows receiving permissions, recovery from an independent Drive copy, and withdrawal.
