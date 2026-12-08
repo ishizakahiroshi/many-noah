@@ -1,10 +1,12 @@
 """Command line entry point for the worker image and trusted local receiver."""
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
+from . import host as h
 from . import recovery as r
 from . import worker as w
 from .adapters import FixtureGateway
@@ -37,8 +39,199 @@ def unique_fields(pairs):
     return fields
 
 
-def main(argv=None):
+HOST_COMMANDS = {"keygen-identity", "keygen-host", "host-key-public", "host-check", "host-plan", "host-apply",
+                 "snapshot", "host-cycle", "request-snapshot", "store-verify", "offsite-push", "offsite-fetch",
+                 "restore-host", "place", "apply-repo", "store-prune"}
+# Host commands report a reason code on standard error as one JSON object.
+DENIED, TRANSFER_FAILED = 7, 8
+
+
+def _trust(args):
+    trust = {}
+    if args.trust_file:
+        doc = json.loads(r.bounded_read(args.trust_file, 65536), object_pairs_hook=unique_fields)
+        if not isinstance(doc, dict) or set(doc) != {"hosts"} or not isinstance(doc["hosts"], dict):
+            raise ValueError("trust file must be {\"hosts\": {name: \"ed25519:...\"}}")
+        trust.update(doc["hosts"])
+    for item in args.trust or []:
+        name, _, key = item.partition("=")
+        trust[name] = key
+    return {name: h.parse_public(key) for name, key in trust.items()}
+
+
+def _write_secret(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
+def _host_definition(path):
+    return h.parse_hostdef(h.load_json(path))
+
+
+def host_main(argv):
     parser = argparse.ArgumentParser(prog="many-noah")
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    sub = commands.add_parser("keygen-identity", help="create the owner's recovery identity (keep it off hosts)")
+    sub.add_argument("out", type=Path)
+    sub = commands.add_parser("keygen-host", help="create a host signing key")
+    sub.add_argument("out", type=Path)
+    sub = commands.add_parser("host-key-public")
+    sub.add_argument("key", type=Path)
+    sub = commands.add_parser("host-check", help="compare this machine with a size profile")
+    sub.add_argument("profile", choices=sorted(h.PROFILES))
+    sub.add_argument("--path", action="append", default=None)
+    for name in ("host-plan", "host-apply", "host-cycle", "snapshot"):
+        sub = commands.add_parser(name)
+        sub.add_argument("definition", type=Path)
+        if name == "host-apply":
+            sub.add_argument("--skip", action="append", default=[], choices=system_steps())
+        if name in ("host-cycle", "snapshot"):
+            sub.add_argument("--allow-unscanned", action="store_true")
+        if name == "snapshot":
+            sub.add_argument("--store", type=Path, required=True)
+            sub.add_argument("--signing-key", type=Path, required=True)
+    sub = commands.add_parser("request-snapshot")
+    sub.add_argument("--trigger-dir", type=Path, default=Path("/var/lib/many-noah/trigger"))
+    for name in ("store-verify", "offsite-fetch", "restore-host"):
+        sub = commands.add_parser(name)
+        if name == "offsite-fetch":
+            sub.add_argument("remote")
+            sub.add_argument("dest", type=Path)
+            sub.add_argument("host")
+        else:
+            sub.add_argument("store", type=Path)
+            sub.add_argument("host")
+        if name == "restore-host":
+            sub.add_argument("out", type=Path)
+            sub.add_argument("--identity", type=Path, required=True)
+        if name != "store-verify":
+            sub.add_argument("--seq", type=int)
+        else:
+            sub.add_argument("--no-objects", action="store_true")
+        sub.add_argument("--trust", action="append", help="HOST=ed25519:BASE64")
+        sub.add_argument("--trust-file", type=Path)
+    sub = commands.add_parser("offsite-push")
+    sub.add_argument("store", type=Path)
+    sub.add_argument("remote")
+    sub.add_argument("host")
+    sub = commands.add_parser("place")
+    sub.add_argument("staging", type=Path)
+    sub.add_argument("--map", action="append", required=True, help="ROOT=/absolute/path")
+    sub.add_argument("--replace", action="store_true")
+    sub.add_argument("--dry-run", action="store_true")
+    sub.add_argument("--chown")
+    sub = commands.add_parser("apply-repo")
+    sub.add_argument("staging", type=Path)
+    sub.add_argument("root")
+    sub.add_argument("path")
+    sub.add_argument("clone", type=Path)
+    sub.add_argument("--allow-other-remote", action="store_true")
+    sub = commands.add_parser("store-prune")
+    sub.add_argument("store", type=Path)
+    sub.add_argument("host")
+    sub.add_argument("--keep", type=int, required=True)
+    sub.add_argument("--require-remote", action="append", required=True)
+    sub.add_argument("--apply", action="store_true")
+    a = parser.parse_args(argv)
+    try:
+        result = _run_host(a)
+    except Exception as error:  # reported as a reason code; tracebacks would echo inputs
+        code, status = _host_failure(error)
+        print(json.dumps({"error": code, "detail": _detail(error)}), file=sys.stderr)
+        return status
+    print(json.dumps(result, sort_keys=True))
+    return 0 if not isinstance(result, dict) or result.get("ok", True) else FAILED
+
+
+def system_steps():
+    from .system import STEPS
+    return STEPS
+
+
+def _detail(error):
+    known = (h.BoundaryRefused, h.Unverified, r.CapacityReached, r.ScannerRejected, h.StoreBusy)
+    if isinstance(error, known) or type(error) is ValueError:
+        return str(error)[:500]
+    return type(error).__name__
+
+
+def _host_failure(error):
+    from .offsite import TransferFailed
+    from .agefmt import AgeError
+    if isinstance(error, r.ScannerRejected):
+        return "scanner", SCANNER_REJECTED
+    if isinstance(error, r.CapacityReached):
+        return "capacity", CAPACITY_REACHED
+    if isinstance(error, (h.Unverified, AgeError, InvalidTag, InvalidSignature)):
+        return "unverified", KEY_OR_DATA_MISMATCH
+    if isinstance(error, h.StoreBusy):
+        return "busy", STORE_BUSY
+    if isinstance(error, (h.BoundaryRefused, PermissionError)):
+        return "denied", DENIED
+    if isinstance(error, TransferFailed):
+        return "transfer", TRANSFER_FAILED
+    return "failed", FAILED
+
+
+def _run_host(a):
+    from . import agefmt
+    from . import offsite
+    if a.cmd == "keygen-identity":
+        identity, recipient = agefmt.generate_identity()
+        _write_secret(a.out, f"# Many Noah recovery identity. Keep it off every host.\n# public key: {recipient}\n{identity}\n".encode())
+        return {"recipient": recipient}
+    if a.cmd == "keygen-host":
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        key = Ed25519PrivateKey.generate()
+        _write_secret(a.out, key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                               serialization.NoEncryption()))
+        return {"public": h.public_text(key)}
+    if a.cmd == "host-key-public":
+        return {"public": h.public_text(h.load_signing_key(a.key))}
+    if a.cmd == "host-check":
+        return h.check_profile(a.profile, h.observe_host(tuple(a.path or ["/"])))
+    if a.cmd == "request-snapshot":
+        from . import system
+        return system.request_snapshot(a.trigger_dir)
+    if a.cmd in ("host-plan", "host-apply", "host-cycle", "snapshot"):
+        definition = _host_definition(a.definition)
+        if a.cmd == "snapshot":
+            return h.snapshot(definition, a.store, h.load_signing_key(a.signing_key), allow_unscanned=a.allow_unscanned)
+        if a.cmd == "host-cycle":
+            return offsite.cycle(definition, allow_unscanned=a.allow_unscanned)
+        from . import system
+        return system.plan(definition) if a.cmd == "host-plan" else system.apply(definition, skip=a.skip)
+    if a.cmd == "store-verify":
+        return h.verify_store(a.store, a.host, _trust(a), check_objects=not a.no_objects)
+    if a.cmd == "offsite-push":
+        return offsite.push(a.store, a.remote, a.host)
+    if a.cmd == "offsite-fetch":
+        return offsite.fetch(a.remote, a.dest, a.host, _trust(a), seq=a.seq)
+    if a.cmd == "restore-host":
+        identities = agefmt.parse_identities(r.bounded_read(a.identity, 65536).decode("ascii"))
+        return h.restore(a.store, a.host, identities, _trust(a), a.out, seq=a.seq)
+    if a.cmd == "place":
+        mapping = {}
+        for item in a.map:
+            name, _, path = item.partition("=")
+            if not path or not Path(path).is_absolute() or name in mapping:
+                raise ValueError("expected ROOT=/absolute/path once per root")
+            mapping[name] = Path(path)
+        return h.place(a.staging, mapping, replace=a.replace, dry_run=a.dry_run, chown=a.chown)
+    if a.cmd == "apply-repo":
+        return h.apply_repo(a.staging, a.root, a.path, a.clone, allow_other_remote=a.allow_other_remote)
+    if a.cmd == "store-prune":
+        return h.prune_local(a.store, a.host, a.keep, [offsite.remote(x) for x in a.require_remote], apply=a.apply)
+    raise ValueError("unknown command")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in HOST_COMMANDS:
+        return host_main(argv)
+    parser = argparse.ArgumentParser(prog="many-noah", epilog="host commands: " + ", ".join(sorted(HOST_COMMANDS)))
     commands = parser.add_subparsers(dest="cmd", required=True)
     definitions = {
         "render": ("config",),
