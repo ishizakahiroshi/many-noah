@@ -394,6 +394,31 @@ class BoundaryTests(HostFixture):
         (target / ".config").chmod(0o700)
         self.assertEqual(h.place(staging, {"acct": target})["conflicts"], [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX file names and permissions")
+    def test_git_configuration_and_names_others_control_are_refused(self):
+        # A changed file whose name is not UTF-8 would travel in the patch unchecked.
+        odd = self.repo / os.fsdecode(b"caf\xe9.bin")
+        odd.write_bytes(b"\0v1\n")
+        git(self.repo, "add", "-A", ".")
+        git(self.repo, "commit", "-qm", "odd name")
+        odd.write_bytes(b"\0v2\n")
+        with self.assertRaisesRegex(h.BoundaryRefused, "UTF-8"):
+            self.snap()
+        odd.unlink()
+        git(self.repo, "commit", "-qam", "drop odd name")
+        # A repository configuration that another account can change is never used.
+        config = self.repo / ".git" / "config"
+        config.chmod(0o666)
+        with self.assertRaisesRegex(h.BoundaryRefused, "owner of the working copy"):
+            self.snap()
+        config.chmod(0o644)
+        self.assertEqual(self.snap()["seq"], 1)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            import pwd
+            os.chown(self.repo / ".git", pwd.getpwnam("nobody").pw_uid, -1)
+            with self.assertRaisesRegex(h.BoundaryRefused, "owner of the working copy"):
+                self.snap()
+
     def test_secret_content_is_refused(self):
         (self.home / "notes" / "key.txt").write_text(PRIVATE_MARKER + "\nAAAA\n")
         with self.assertRaisesRegex(r.ScannerRejected, "files/acct/notes/key.txt"):

@@ -33,6 +33,13 @@ cd "$kit"
 actual=$(sha256sum SHA256SUMS | cut -d' ' -f1)
 [ "$actual" = "$expected" ] || { echo "kit fingerprint does not match; nothing was installed" >&2; exit 1; }
 sha256sum --check --quiet --strict SHA256SUMS
+# Only the files that the fingerprinted list names may be installed.
+if [ -n "$(find . -mindepth 1 ! -type d ! -type f -print)" ]; then
+  echo "the kit holds links or special files; nothing was installed" >&2; exit 1
+fi
+listed=$(cut -c67- SHA256SUMS | LC_ALL=C sort)
+present=$(find . -mindepth 1 -type f ! -path ./SHA256SUMS -print | sed 's|^\./||' | LC_ALL=C sort)
+[ "$listed" = "$present" ] || { echo "the kit holds files that SHA256SUMS does not list; nothing was installed" >&2; exit 1; }
 "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
   echo "python3 3.11 or later is required" >&2; exit 1; }
 tag=$("$py" -c 'import sys; print("cp%d%d" % sys.version_info[:2])')

@@ -383,6 +383,37 @@ def _owner_kwargs(info):
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}}
 
 
+def _git_dir_belongs_to_owner(fd, label):
+    """Git runs as the owner of the working copy and reads .git/config, which can name programs.
+
+    Refuse a .git directory or configuration that another account owns or can change, so
+    that running as root never executes a configuration written by someone else.
+    """
+    owner = os.fstat(fd).st_uid
+    git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        checks = [os.fstat(git_fd)]
+        for name in ("config", "config.worktree", "commondir"):
+            try:
+                checks.append(os.stat(name, dir_fd=git_fd, follow_symlinks=False))
+            except FileNotFoundError:
+                continue
+        for info in checks:
+            if (info.st_uid != owner or stat.S_ISLNK(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o002
+                    or (stat.S_IMODE(info.st_mode) & 0o020 and info.st_gid != _primary_gid(owner))):
+                raise BoundaryRefused(f"{label}: .git must belong to the owner of the working copy")
+    finally:
+        os.close(git_fd)
+
+
+def _primary_gid(uid):
+    import pwd
+    try:
+        return pwd.getpwuid(uid).pw_gid
+    except KeyError:
+        return None
+
+
 def _git(repo, args, *, limit=4 * MIB, sink=None, check=True, fd=None, deadline=GIT_DEADLINE):
     """Run git with bounded output and a wall-clock deadline.
 
@@ -587,6 +618,8 @@ def _repo_state(collector, index, name, parts, scan_extra):
             raise ValueError("selected repository has no .git directory") from None
         if not stat.S_ISDIR(info.st_mode) or _reparse(info):
             raise BoundaryRefused(f"{label}: .git must be a directory (linked worktrees are not supported)")
+        if fd is not None:
+            _git_dir_belongs_to_owner(fd, label)
 
         def git(args, **kwargs):
             return _git(repo, args, fd=fd, **kwargs)
@@ -637,20 +670,18 @@ def _repo_state(collector, index, name, parts, scan_extra):
                       "--no-color", head]
         status_args = ["diff", "--name-status", "-z", "--no-renames", head]
         patch, check_copy = out / "worktree.patch.new", out / "worktree.patch.check"
-        unverifiable = 0
         for attempt in range(3):
             copies = scan_extra / f"repo-{index}-worktree-{attempt}"
             with open(patch, "wb") as sink:
                 git(patch_args, limit=limit, sink=sink)
             changed_raw = git(status_args)[0]
             changed = []
-            unverifiable = 0
             fields = changed_raw.split(b"\0")[:-1] if changed_raw else []
             for status_code, raw in zip(fields[0::2], fields[1::2]):
                 rel = _decoded(raw)
-                if rel is None:
-                    unverifiable += 1  # restored by the patch, not checked by name
-                    continue
+                if rel is None:  # it would travel in the patch without a name check or a raw scan
+                    raise BoundaryRefused(f"{label}: a changed file has a name that is not valid UTF-8; "
+                                          "rename or commit it")
                 if status_code == b"D":
                     changed.append({"path": "/".join(rel), "sha256": None})
                     continue
@@ -676,8 +707,6 @@ def _repo_state(collector, index, name, parts, scan_extra):
         patch_path = out / "worktree.patch"
         os.replace(patch, patch_path)
         collector.account(patch_path.stat().st_size)
-        if unverifiable:
-            collector.warnings.append(f"{label}: {unverifiable} changed files have names that are checked only through the patch")
         untracked = []
         listed = git(["ls-files", "--others", "--exclude-standard", "-z"])[0]
         for raw in (listed.split(b"\0")[:-1] if listed else []):
