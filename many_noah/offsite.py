@@ -181,27 +181,47 @@ def cycle(definition, *, allow_unscanned=False):
     return result
 
 
-def _request_mark(path):
+REQUEST_RESET = 4096  # bytes of pending requests after which a run empties the request file
+
+
+def _request_size(path):
     try:
-        return os.stat(path).st_mtime_ns
+        info = os.stat(path, follow_symlinks=False)
     except FileNotFoundError:
         return 0
+    return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
 
-def _consume_request(path):
-    """Empty the root-owned request file (its size stays bounded) and return its new mark."""
+def _consume_request(path, epoch):
+    """Record how much of the request file this run covers. Returns (epoch, covered size).
+
+    Callers append to the file, so within one epoch its size only grows and a size
+    says which requests came before this run. Sizes replace clock readings, which can
+    step backwards. The file is emptied only after it has grown past REQUEST_RESET;
+    that starts a new epoch, and callers that saw the old one ask again.
+    """
     try:
         fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except (FileNotFoundError, PermissionError):
-        return _request_mark(path)
+    except (FileNotFoundError, PermissionError, OSError):
+        return epoch, _request_size(path)
     try:
         info = os.fstat(fd)
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (os.name == "nt" or info.st_uid == os.geteuid()):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return epoch, 0
+        if info.st_size >= REQUEST_RESET and (os.name == "nt" or info.st_uid == os.geteuid()):
             os.ftruncate(fd, 0)
-        return os.fstat(fd).st_mtime_ns
+            return epoch + 1, 0
+        return epoch, info.st_size
     finally:
         os.close(fd)
 
+
+def read_status(path):
+    try:
+        status = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return status if isinstance(status, dict) else {}
 
 def _settle(status_path, min_gap):
     """Wait so that runs start at least min_gap seconds apart. Requests in between are coalesced."""
@@ -227,29 +247,34 @@ def serve(definition, *, allow_unscanned=False, max_runs=3, min_gap=60):
 
     A request written while a run is active would otherwise be lost, because a
     path unit does not queue changes made while its service runs. The status
-    file holds times, sequence numbers and remote ids only, and is readable by
-    the work account so that `request-snapshot --wait` can confirm its request.
+    file holds counters, times, sequence numbers and remote ids only, and is
+    readable by the work account so that `request-snapshot --wait` can confirm
+    its request: `run` counts runs, `epoch` counts resets of the request file and
+    `covers_size` is the size of the request file that the run covered.
     """
     system = definition.get("system") or {}
     request = Path(system.get("trigger_dir", "/var/lib/many-noah/trigger")) / "request"
     status_path = Path(system.get("status_path", "/var/lib/many-noah/status.json"))
+    previous = read_status(status_path)
+    run = previous.get("run") if isinstance(previous.get("run"), int) else 0
+    epoch = previous.get("epoch") if isinstance(previous.get("epoch"), int) else 0
     result = None
     for _ in range(max_runs):
         _settle(status_path, min_gap)
-        mark = _consume_request(request)
-        started = time.time()
+        run += 1
+        epoch, covered = _consume_request(request, epoch)
+        base = {"format": "noah-status/v1", "host": definition["host"], "run": run, "epoch": epoch,
+                "covers_size": covered, "started": time.time()}
         try:
             result = cycle(definition, allow_unscanned=allow_unscanned)
         except Exception as error:
-            _write_status(status_path, {"format": "noah-status/v1", "host": definition["host"], "covers_request_ns": mark,
-                                        "started": started, "finished": time.time(), "ok": False,
-                                        "error": type(error).__name__, "seq": None})
+            _write_status(status_path, {**base, "finished": time.time(), "ok": False, "error": type(error).__name__,
+                                        "seq": None})
             raise
-        _write_status(status_path, {"format": "noah-status/v1", "host": definition["host"], "covers_request_ns": mark,
-                                    "started": started, "finished": time.time(), "ok": result["ok"], "error": None,
+        _write_status(status_path, {**base, "finished": time.time(), "ok": result["ok"], "error": None,
                                     "seq": result["snapshot"]["seq"],
                                     "remotes": {k: ("verified" if "error" not in v else "failed")
                                                 for k, v in result["remotes"].items()}})
-        if _request_mark(request) == mark:
+        if _request_size(request) <= covered:
             break
     return result

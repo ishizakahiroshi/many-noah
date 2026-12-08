@@ -305,33 +305,64 @@ def apply(definition, *, skip=()):
     return report
 
 
-def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"], status_path=DEFAULTS["status_path"], wait=0):
-    """Ask the root-owned snapshot service for a run. The caller needs no other privilege.
+REQUEST_LIMIT = 65536
 
-    With wait > 0, poll the public status file until a run that started after
-    this request has finished, and report its outcome.
+
+def request_outcome(status, before, mark):
+    """Decide from the public status whether a request is covered.
+
+    `before` holds the run and epoch published before the request was appended,
+    `mark` the request file size right after it. Only a later run of the same
+    epoch whose covered size reaches the mark has seen the request. A new epoch
+    means the file was emptied meanwhile, so the caller asks again.
     """
-    import json
-    import time
-    request = Path(trigger_dir) / "request"
-    fd = os.open(request, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    run = status.get("run")
+    if not isinstance(run, int) or run <= before["run"]:
+        return "wait"
+    if status.get("epoch") != before["epoch"]:
+        return "again"
+    covered = status.get("covers_size")
+    return "done" if isinstance(covered, int) and covered >= mark else "wait"
+
+
+def _append_request(request, status_path):
+    from .offsite import read_status
+    status = read_status(status_path)
+    before = {"run": status.get("run") if isinstance(status.get("run"), int) else 0,
+              "epoch": status.get("epoch") if isinstance(status.get("epoch"), int) else 0}
+    fd = os.open(request, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0:
             raise ValueError("unexpected request file; rerun host-apply")
+        if info.st_size >= REQUEST_LIMIT:
+            raise ValueError("too many pending requests; the service empties the file at its next run")
         os.write(fd, b"1\n")
-        mark = os.fstat(fd).st_mtime_ns
+        return before, os.fstat(fd).st_size
     finally:
         os.close(fd)
+
+
+def request_snapshot(trigger_dir=DEFAULTS["trigger_dir"], status_path=DEFAULTS["status_path"], wait=0):
+    """Ask the root-owned snapshot service for a run. The caller needs no other privilege.
+
+    With wait > 0, poll the public status file until a run that started after
+    this request has finished, and report its outcome. Counters and sizes are
+    compared, never clock readings.
+    """
+    import time
+    from .offsite import read_status
+    request = Path(trigger_dir) / "request"
+    before, mark = _append_request(request, status_path)
     if wait <= 0:
         return {"requested": True}
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        try:
-            status = json.loads(Path(status_path).read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
-            status = None
-        if status and status.get("covers_request_ns", 0) >= mark:
+        status = read_status(status_path)
+        outcome = request_outcome(status, before, mark)
+        if outcome == "done":
             return {"requested": True, "completed": True, "ok": bool(status.get("ok")), "status": status}
+        if outcome == "again":
+            before, mark = _append_request(request, status_path)
         time.sleep(1)
     return {"requested": True, "completed": False, "ok": False}

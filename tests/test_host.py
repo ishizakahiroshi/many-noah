@@ -422,6 +422,11 @@ class BoundaryTests(HostFixture):
             with self.assertRaises(h.BoundaryRefused):
                 self.snap()
         config.chmod(0o644)
+        # A sticky bit does not make a shared .git safe: others could add a configuration file.
+        (self.repo / ".git").chmod(0o1777)
+        with self.assertRaisesRegex(h.BoundaryRefused, "owner of the working copy"):
+            self.snap()
+        (self.repo / ".git").chmod(0o755)
         # Nobody else may rearrange the path to the working copy.
         self.repo.chmod(0o777)
         with self.assertRaisesRegex(h.BoundaryRefused, "path to this working copy"):
@@ -580,8 +585,8 @@ class StoreTests(HostFixture):
         def fake_cycle(_definition, allow_unscanned=False):
             calls.append(1)
             if len(calls) == 1:  # a request arrives while the first run is active
-                time.sleep(0.05)
-                request.write_text("1\n")
+                with open(request, "ab") as stream:
+                    stream.write(b"1\n")
             return {"ok": True, "snapshot": {"seq": len(calls)}, "remotes": {"abc": {"verified": True}}}
 
         original = offsite.cycle
@@ -593,7 +598,18 @@ class StoreTests(HostFixture):
         self.assertEqual(len(calls), 2)
         published = json.loads(status.read_text())
         self.assertEqual((published["seq"], published["ok"], published["remotes"]), (2, True, {"abc": "verified"}))
-        self.assertEqual(published["covers_request_ns"], os.stat(request).st_mtime_ns)
+        self.assertEqual((published["run"], published["epoch"], published["covers_size"]), (2, 0, 2))
+        # The service never writes to the request file below the reset size, so it cannot wake itself.
+        self.assertEqual(request.read_bytes(), b"1\n")
+        request.write_bytes(b"1\n" * (offsite.REQUEST_RESET // 2))
+        offsite.cycle = fake_cycle
+        try:
+            offsite.serve(definition, min_gap=0)
+        finally:
+            offsite.cycle = original
+        published = json.loads(status.read_text())
+        self.assertEqual((published["run"], published["epoch"], published["covers_size"]), (3, 1, 0))
+        self.assertEqual(request.stat().st_size, 0)
 
         def failing_cycle(_definition, allow_unscanned=False):
             raise h.BoundaryRefused("x")
@@ -607,6 +623,18 @@ class StoreTests(HostFixture):
         self.assertEqual((json.loads(status.read_text())["ok"], json.loads(status.read_text())["error"]),
                          (False, "BoundaryRefused"))
 
+    def test_request_confirmation_uses_counters_not_clocks(self):
+        before = {"run": 5, "epoch": 2}
+        # The status that existed before the request never confirms it, whatever its numbers.
+        self.assertEqual(s.request_outcome({"run": 5, "epoch": 2, "covers_size": 10**6}, before, 2), "wait")
+        # A later run that read the file before the request was appended.
+        self.assertEqual(s.request_outcome({"run": 6, "epoch": 2, "covers_size": 0}, before, 2), "wait")
+        self.assertEqual(s.request_outcome({"run": 6, "epoch": 2, "covers_size": 2}, before, 2), "done")
+        # The file was emptied meanwhile (a run in progress reset it): ask again.
+        self.assertEqual(s.request_outcome({"run": 6, "epoch": 3, "covers_size": 4096}, before, 2), "again")
+        # Missing or damaged status never confirms.
+        for broken in ({}, {"run": "7"}, {"run": 7, "epoch": 2}, {"run": 7, "epoch": 2, "covers_size": "9"}):
+            self.assertEqual(s.request_outcome(broken, before, 2), "wait", broken)
     def test_remote_names_cannot_carry_credentials(self):
         for bad in (":s3,access_key_id=x:bucket", "r2,secret=x:bucket", "r2:bucket?x=1"):
             with self.assertRaises(ValueError, msg=bad):

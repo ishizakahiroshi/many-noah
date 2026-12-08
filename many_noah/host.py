@@ -392,7 +392,7 @@ def _git_dir_belongs_to_owner(fd, label, repo):
     """
     owner = os.fstat(fd).st_uid
     chain = [os.lstat(p) for p in (Path(repo), *Path(repo).parents)] + [os.fstat(fd)]
-    if not all(_only_changeable_by(info, {0, owner}) for info in chain):
+    if not all(_only_changeable_by(info, {0, owner}, allow_sticky=True) for info in chain):
         raise BoundaryRefused(f"{label}: another account can change the path to this working copy")
     git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     try:
@@ -409,23 +409,32 @@ def _git_dir_belongs_to_owner(fd, label, repo):
 
 
 def _group_private(gid, uid):
-    """True if no account other than uid acts with group gid (a user private group)."""
+    """True only for a user private group: the account's primary group, named after it, used by no one else.
+
+    Anything that cannot be confirmed from the account databases counts as shared.
+    """
     import grp
     import pwd
     try:
-        name = pwd.getpwuid(uid).pw_name
-        members = set(grp.getgrgid(gid).gr_mem)
+        account = pwd.getpwuid(uid)
+        group = grp.getgrgid(gid)
     except KeyError:
         return False
-    return not members - {name} and all(p.pw_uid == uid for p in pwd.getpwall() if p.pw_gid == gid)
+    if gid != account.pw_gid or group.gr_name != account.pw_name or set(group.gr_mem) - {account.pw_name}:
+        return False
+    return all(p.pw_uid == uid for p in pwd.getpwall() if p.pw_gid == gid)
 
 
-def _only_changeable_by(info, owners):
-    """True if only the given accounts can change this file, or add, remove or rename entries of this directory."""
+def _only_changeable_by(info, owners, *, allow_sticky=False):
+    """True if only the given accounts can change this file, or add, remove or rename entries of this directory.
+
+    With allow_sticky, a sticky directory (such as /tmp) on the path counts, because others cannot move
+    entries they do not own. It never counts for the contents of .git, where adding a file is enough.
+    """
     if info.st_uid not in owners or stat.S_ISLNK(info.st_mode):
         return False
     mode = stat.S_IMODE(info.st_mode)
-    sticky = stat.S_ISDIR(info.st_mode) and mode & stat.S_ISVTX  # others cannot move entries they do not own
+    sticky = allow_sticky and stat.S_ISDIR(info.st_mode) and mode & stat.S_ISVTX
     if mode & 0o002 and not sticky:
         return False
     return not (mode & 0o020 and not sticky and not _group_private(info.st_gid, info.st_uid))
