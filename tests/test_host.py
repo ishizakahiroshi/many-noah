@@ -302,6 +302,27 @@ class BoundaryTests(HostFixture):
         with self.assertRaisesRegex(ValueError, "does not exist"):
             h.place(staging, {"acct": self.tmp / "missing-root"})
 
+    @unittest.skipUnless(os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0, "needs root on POSIX")
+    def test_grant_hands_one_root_to_its_owner(self):
+        import pwd
+        nobody = pwd.getpwnam("nobody")
+        self.snap()
+        staging = self.tmp / "staging"
+        result = h.restore(self.store, "dev-a", self.identities(), self.trust, staging, grant={"acct": "nobody"})
+        granted = Path(result["granted"]["acct"]["staging"])
+        self.assertEqual(granted, staging / "grant-acct")
+        for path in [granted, *granted.rglob("*")]:
+            self.assertEqual(path.lstat().st_uid, nobody.pw_uid, path)
+        part = json.loads((granted / "noah" / "snapshot.json").read_text())
+        self.assertEqual({f["root"] for f in part["files"]}, {"acct"})
+        self.assertEqual(len(part["repos"]), 1)
+        self.assertEqual((staging / "noah" / "snapshot.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((staging / "files").stat().st_uid, 0)
+        self.assertEqual((staging / "files").stat().st_mode & 0o777, 0o700)
+        self.assertTrue((staging / "files" / "etc" / "service.conf").is_file())
+        self.assertFalse((staging / "files" / "acct").exists())
+        self.assertEqual(h.place(staging, {}, dry_run=True)["unmapped_roots"], ["acct", "etc"])
+
     def test_place_never_writes_through_links(self):
         if not can_symlink(self.tmp):
             self.skipTest("symbolic links need extra privileges on this system")

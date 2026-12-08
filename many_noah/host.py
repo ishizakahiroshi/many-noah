@@ -871,37 +871,50 @@ def restore(store, host, identities, trust, out, *, seq=None, grant=None, limit=
 
 
 def _grant(out, manifest, grant):
-    """Hand the verified parts of one root to the account that will place them.
+    """Move the verified parts of one root into a staging tree owned by its account.
 
-    The staging directory stays root-owned. Granted subtrees become readable
-    only by their account, so each owner places its own files.
+    Each grant gets `grant-<root>/` with a manifest filtered to that root and
+    the matching files and repositories, so the account can place them itself.
+    Ownership is handed over bottom-up through directory descriptors without
+    following links, and the grant directory itself last, so the account cannot
+    change the tree while root is still working in it. The full manifest and
+    other roots stay readable by root only.
     """
     if not grant:
         return {}
     if os.name == "nt" or os.geteuid() != 0:
         raise PermissionError("granting staged roots needs root on a POSIX host")
     import pwd
-    unknown = set(grant) - set(manifest["roots"])
-    if unknown:
+    if set(grant) - set(manifest["roots"]):
         raise ValueError("granted root is not in the snapshot")
-    out.chmod(0o711)
-    (out / "noah").chmod(0o711)
-    (out / "noah" / "snapshot.json").chmod(0o644)
     granted = {}
+    out.chmod(0o711)  # traversal only; nothing inside is listable by others
     for name, user in grant.items():
         record = pwd.getpwnam(user)
         if record.pw_uid == 0:
             raise ValueError("grant to root is unnecessary")
-        subtrees = [out / "files" / name] + [out / "repos" / str(r["index"]) for r in manifest["repos"] if r["root"] == name]
-        for subtree in subtrees:
-            if not subtree.exists():
-                continue
-            subtree.parent.chmod(0o711)
-            for path in [subtree, *subtree.rglob("*")]:
-                os.lchown(path, record.pw_uid, record.pw_gid)
-        granted[name] = user
+        target = out / f"grant-{name}"
+        target.mkdir(mode=0o700)
+        repos = [r for r in manifest["repos"] if r["root"] == name]
+        part = dict(manifest, files=[f for f in manifest["files"] if f["root"] == name], repos=repos, roots=[name])
+        _private_parents(target, ["noah"])
+        _write_new(target / "noah" / "snapshot.json", io.BytesIO(_canonical(part)))
+        if (out / "files" / name).exists():
+            _private_parents(target, ["files"])
+            os.rename(out / "files" / name, target / "files" / name)
+        for repo in repos:
+            _private_parents(target, ["repos"])
+            os.rename(out / "repos" / str(repo["index"]), target / "repos" / str(repo["index"]))
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for _, dirnames, filenames, dirfd in os.fwalk(dir_fd=fd, topdown=False, follow_symlinks=False):
+                for entry in dirnames + filenames:
+                    os.chown(entry, record.pw_uid, record.pw_gid, dir_fd=dirfd, follow_symlinks=False)
+            os.fchown(fd, record.pw_uid, record.pw_gid)
+        finally:
+            os.close(fd)
+        granted[name] = {"user": user, "staging": str(target)}
     return granted
-
 
 def _expected_members(manifest):
     expected = {}
