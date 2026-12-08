@@ -9,7 +9,7 @@ A snapshot keeps only what the host definition selects:
 - Files and trees under named roots, for example a work account's home and a service's configuration directory.
 - Git working copies: the HEAD commit, commits not yet on the upstream (as a Git bundle), the uncommitted diff against HEAD and untracked files that Git does not ignore.
 
-The operating system, packages, caches and anything that can be downloaded again are rebuilt, not copied. Credentials are never copied: provider sign-in, SSH keys, storage keys and tokens are issued again for the new host. Process memory, terminal sessions and running AI sessions are not moved. Empty directories, symbolic links (except links that Git tracks in a working copy, which the diff carries), file ownership, ACLs, extended attributes, ignored files, submodule working trees and the split between staged and unstaged changes are not kept. Permission bits are. Names that are not valid UTF-8 are counted as `unportable` and skipped.
+The operating system, packages, caches and anything that can be downloaded again are rebuilt, not copied. Credentials are never copied: provider sign-in, SSH keys, storage keys and tokens are issued again for the new host. Process memory, terminal sessions and running AI sessions are not moved. Empty directories, symbolic links (except links that Git tracks in a working copy, which the diff carries), file ownership, ACLs, extended attributes, ignored files, submodule working trees and the split between staged and unstaged changes are not kept. Permission bits are. Names that are not valid UTF-8 are counted as `unportable` and skipped; a changed tracked file with such a name stops the snapshot, because the diff would carry it unchecked.
 
 ## Keys and who holds them
 
@@ -60,6 +60,7 @@ A snapshot from one profile can be restored on a host of another profile if the 
 
 - `host` is a new identifier for every machine. A replacement gets its own name and signing key.
 - Paths are relative POSIX paths under a root. Trees are walked without following links; links, sockets and devices are counted and skipped, and `.git` directories inside trees are skipped (list working copies under `repos`).
+- Git runs as the owner of each working copy. A working copy is captured only if its `.git` directory and configuration belong to that owner and no other account can change them or the directories on its path (a sticky directory such as `/tmp`, or a group that only the owner uses, counts as unchangeable by others).
 - `exclude` patterns skip files and directories. A pattern without `/` matches any path component.
 - `deny` patterns make the snapshot fail if a selection reaches them. Use it for data that must never leave the host class, such as another organisation's work.
 - Credential stores always fail the snapshot unless they are excluded explicitly: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `.cloudflared`, keyrings, `.config/gh`, `.config/gcloud`, `.config/rclone`, `.config/kinko`, `.env` and `.env.*`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.s3cfg`, `.dockercfg`, `credentials*`, `auth.json`, WireGuard and NetworkManager connection files, `*.pem`, `*.key`, `id_*` key files, `*.sign` and similar.
@@ -113,7 +114,7 @@ A generation counts as saved off-site only when `offsite-push` (or `host-cycle`)
 
 ### Prepare a new host
 
-1. On a trusted machine, build the offline kit and keep it next to the mirrors: `python scripts/make_kit.py KIT --python 3.12 --arch x86_64`. Record the printed `fingerprint` (the SHA-256 of `SHA256SUMS`) with the trust file, not inside the kit. On the host, as root, compare `sha256sum KIT/SHA256SUMS` with the recorded value, then run `sh KIT/install.sh FINGERPRINT`; it installs nothing if the value differs or any file fails its checksum. The kit carries the source, the locked wheels and SHA256SUMS, so it needs neither GitHub nor PyPI.
+1. On a trusted machine, build the offline kit and keep it next to the mirrors: `python scripts/make_kit.py KIT --python 3.12 --arch x86_64`. Record the printed `fingerprint` (the SHA-256 of `SHA256SUMS`) with the trust file, not inside the kit. On the host, as root, compare `sha256sum KIT/SHA256SUMS` with the recorded value, then run `sh KIT/install.sh FINGERPRINT`; it installs nothing if the value differs, any file fails its checksum, or the kit holds a link or a file the list does not name. The kit carries the source, the locked wheels and SHA256SUMS, so it needs neither GitHub nor PyPI.
 2. `many-noah host-check 2g` (the intended profile).
 3. Copy the host definition to `/etc/many-noah/host.json` and run `many-noah host-plan`, then `many-noah host-apply`.
 4. Record the printed signing public key in the owner's trust file under the new host name.

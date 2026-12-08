@@ -383,13 +383,17 @@ def _owner_kwargs(info):
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}}
 
 
-def _git_dir_belongs_to_owner(fd, label):
+def _git_dir_belongs_to_owner(fd, label, repo):
     """Git runs as the owner of the working copy and reads .git/config, which can name programs.
 
-    Refuse a .git directory or configuration that another account owns or can change, so
-    that running as root never executes a configuration written by someone else.
+    Refuse a .git directory or configuration that another account owns or can change, and a
+    working copy whose path another account could rearrange between this check and git's
+    start, so that running as root never executes a configuration written by someone else.
     """
     owner = os.fstat(fd).st_uid
+    chain = [os.lstat(p) for p in (Path(repo), *Path(repo).parents)] + [os.fstat(fd)]
+    if not all(_only_changeable_by(info, {0, owner}) for info in chain):
+        raise BoundaryRefused(f"{label}: another account can change the path to this working copy")
     git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     try:
         checks = [os.fstat(git_fd)]
@@ -398,21 +402,33 @@ def _git_dir_belongs_to_owner(fd, label):
                 checks.append(os.stat(name, dir_fd=git_fd, follow_symlinks=False))
             except FileNotFoundError:
                 continue
-        for info in checks:
-            if (info.st_uid != owner or stat.S_ISLNK(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o002
-                    or (stat.S_IMODE(info.st_mode) & 0o020 and info.st_gid != _primary_gid(owner))):
-                raise BoundaryRefused(f"{label}: .git must belong to the owner of the working copy")
+        if not all(_only_changeable_by(info, {owner}) for info in checks):
+            raise BoundaryRefused(f"{label}: .git must belong to the owner of the working copy")
     finally:
         os.close(git_fd)
 
 
-def _primary_gid(uid):
+def _group_private(gid, uid):
+    """True if no account other than uid acts with group gid (a user private group)."""
+    import grp
     import pwd
     try:
-        return pwd.getpwuid(uid).pw_gid
+        name = pwd.getpwuid(uid).pw_name
+        members = set(grp.getgrgid(gid).gr_mem)
     except KeyError:
-        return None
+        return False
+    return not members - {name} and all(p.pw_uid == uid for p in pwd.getpwall() if p.pw_gid == gid)
 
+
+def _only_changeable_by(info, owners):
+    """True if only the given accounts can change this file, or add, remove or rename entries of this directory."""
+    if info.st_uid not in owners or stat.S_ISLNK(info.st_mode):
+        return False
+    mode = stat.S_IMODE(info.st_mode)
+    sticky = stat.S_ISDIR(info.st_mode) and mode & stat.S_ISVTX  # others cannot move entries they do not own
+    if mode & 0o002 and not sticky:
+        return False
+    return not (mode & 0o020 and not sticky and not _group_private(info.st_gid, info.st_uid))
 
 def _git(repo, args, *, limit=4 * MIB, sink=None, check=True, fd=None, deadline=GIT_DEADLINE):
     """Run git with bounded output and a wall-clock deadline.
@@ -619,7 +635,7 @@ def _repo_state(collector, index, name, parts, scan_extra):
         if not stat.S_ISDIR(info.st_mode) or _reparse(info):
             raise BoundaryRefused(f"{label}: .git must be a directory (linked worktrees are not supported)")
         if fd is not None:
-            _git_dir_belongs_to_owner(fd, label)
+            _git_dir_belongs_to_owner(fd, label, repo)
 
         def git(args, **kwargs):
             return _git(repo, args, fd=fd, **kwargs)
@@ -1325,7 +1341,7 @@ def _private_to_me(info):
         return True
     mode = stat.S_IMODE(info.st_mode)
     return (info.st_uid == os.geteuid() and not mode & 0o002
-            and (not mode & 0o020 or info.st_gid == os.getegid()))
+            and (not mode & 0o020 or _group_private(info.st_gid, info.st_uid)))
 
 
 def _write_restored(source, root, parts, mode, replace):

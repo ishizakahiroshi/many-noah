@@ -413,6 +413,20 @@ class BoundaryTests(HostFixture):
             self.snap()
         config.chmod(0o644)
         self.assertEqual(self.snap()["seq"], 1)
+        # A group-writable configuration is accepted only for a group no other account uses.
+        config.chmod(0o664)
+        info = config.stat()
+        if h._group_private(info.st_gid, info.st_uid):
+            self.assertEqual(self.snap()["seq"], 1)
+        else:
+            with self.assertRaises(h.BoundaryRefused):
+                self.snap()
+        config.chmod(0o644)
+        # Nobody else may rearrange the path to the working copy.
+        self.repo.chmod(0o777)
+        with self.assertRaisesRegex(h.BoundaryRefused, "path to this working copy"):
+            self.snap()
+        self.repo.chmod(0o755)
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             import pwd
             os.chown(self.repo / ".git", pwd.getpwnam("nobody").pw_uid, -1)
