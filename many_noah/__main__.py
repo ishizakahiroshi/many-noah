@@ -51,17 +51,18 @@ def _trust(args):
     if args.trust_file:
         doc = json.loads(r.bounded_read(args.trust_file, 65536), object_pairs_hook=unique_fields)
         if not isinstance(doc, dict) or set(doc) != {"hosts"} or not isinstance(doc["hosts"], dict):
-            raise ValueError("trust file must be {\"hosts\": {name: \"ed25519:...\" or {\"key\": ..., \"until_seq\": N}}}")
+            raise ValueError("trust file must be {\"hosts\": {name: \"ed25519:...\" or {\"key\", \"until_seq\", \"until_hash\"}}}")
         trust.update(doc["hosts"])
     for item in args.trust or []:
         name, _, key = item.partition("=")
         trust[name] = key
     for item in getattr(args, "retired", None) or []:
-        name, _, seq = item.partition("=")
-        if name not in trust or not seq.isdecimal():
-            raise ValueError("--retired HOST=SEQ needs a trusted HOST")
+        name, _, rest = item.partition("=")
+        seq, _, digest = rest.partition(":")
+        if name not in trust or not seq.isdecimal() or not digest:
+            raise ValueError("--retired HOST=SEQ:HASH needs a trusted HOST and the entry hash from store-verify")
         key = trust[name]["key"] if isinstance(trust[name], dict) else trust[name]
-        trust[name] = {"key": key, "until_seq": int(seq)}
+        trust[name] = {"key": key, "until_seq": int(seq), "until_hash": digest}
     for name, value in trust.items():
         h._trusted(trust, name)  # validate every entry up front
     return trust
@@ -120,7 +121,7 @@ def host_main(argv):
             sub.add_argument("--no-objects", action="store_true")
         sub.add_argument("--trust", action="append", help="HOST=ed25519:BASE64")
         sub.add_argument("--trust-file", type=Path)
-        sub.add_argument("--retired", action="append", help="HOST=SEQ: accept that host's entries only up to SEQ")
+        sub.add_argument("--retired", action="append", help="HOST=SEQ:HASH: accept only that entry of a lost host and what its chain reaches")
     sub = commands.add_parser("offsite-push")
     sub.add_argument("store", type=Path)
     sub.add_argument("remote")

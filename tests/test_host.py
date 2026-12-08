@@ -193,7 +193,9 @@ class SnapshotRestoreTests(HostFixture):
         for text in ("# one\n", "# two\n", "# three after the host was declared lost\n"):
             (self.home / "notes" / "plan.md").write_text(text)
             self.snap()
-        retired = {"dev-a": {"key": self.signer.public_key(), "until_seq": 2}}
+        healthy = h.verify_store(self.store, "dev-a", self.trust)
+        anchor = healthy["generations"][1]["hash"]
+        retired = {"dev-a": {"key": self.signer.public_key(), "until_seq": 2, "until_hash": anchor}}
         report = h.verify_store(self.store, "dev-a", retired)
         self.assertEqual([g["status"] for g in report["generations"]], ["signed", "signed", "after-retirement"])
         self.assertEqual(report["latest_restorable"], 2)
@@ -201,9 +203,19 @@ class SnapshotRestoreTests(HostFixture):
         self.assertEqual(h.restore(self.store, "dev-a", self.identities(), retired, staging)["seq"], 2)
         with self.assertRaises(h.Unverified):
             h.restore(self.store, "dev-a", self.identities(), retired, self.tmp / "s3", seq=3)
-        with self.assertRaises(ValueError):
-            h.verify_store(self.store, "dev-a", {"dev-a": {"key": self.signer.public_key(), "until_seq": -1}})
-
+        # With the stolen key, a replaced earlier entry is still refused because the chain from the anchor misses it.
+        import base64
+        index = self.store / "index" / "dev-a" / "00000001.json"
+        forged = dict(json.loads(index.read_text())["entry"], created="2000-01-01T00:00:00Z")
+        signature = base64.b64encode(self.signer.sign(b"noah-index/v1\n" + h._canonical(forged))).decode()
+        index.write_text(json.dumps({"entry": forged, "sig": signature}))
+        statuses = [g["status"] for g in h.verify_store(self.store, "dev-a", retired)["generations"]]
+        self.assertEqual(statuses, ["unanchored", "signed", "after-retirement"])
+        wrong = dict(retired["dev-a"], until_hash="0" * 64)
+        self.assertIsNone(h.verify_store(self.store, "dev-a", {"dev-a": wrong})["latest_restorable"])
+        for bad in ({"until_seq": 2}, {"until_seq": 0, "until_hash": anchor}, {"until_seq": 2, "until_hash": "x"}):
+            with self.assertRaises(ValueError, msg=bad):
+                h.verify_store(self.store, "dev-a", {"dev-a": {"key": self.signer.public_key(), **bad}})
     def test_unsafe_archive_members_are_refused(self):
         manifest = {"format": h.SNAPSHOT_FORMAT, "host": "dev-a", "seq": 1, "created": "x", "roots": ["acct"],
                     "files": [{"root": "acct", "path": "a.txt", "sha256": r.hash_bytes(b"a"), "size": 1, "mode": 0o600}],

@@ -101,7 +101,7 @@ All host commands print one JSON object on standard output. On failure they prin
 | `apply-repo STAGING ROOT PATH CLONE` | owner of the clone | In a clean clone of the same remote: fetches the bundle, checks out the branch at the saved HEAD, applies the diff, writes untracked files and verifies every hash |
 | `store-prune STORE HOST --keep N --require-remote R...` | root | Removes local objects already verified on every named remote. Index entries stay |
 
-Trust is given as `--trust HOST=ed25519:BASE64` or `--trust-file F` with `{"hosts": {"HOST": "ed25519:BASE64"}}`. For a lost or retired host use `{"key": "ed25519:BASE64", "until_seq": N}` or add `--retired HOST=N`; its later entries are reported as `after-retirement` and are not restored.
+Trust is given as `--trust HOST=ed25519:BASE64` or `--trust-file F` with `{"hosts": {"HOST": "ed25519:BASE64"}}`. For a lost or retired host use `{"key": "ed25519:BASE64", "until_seq": N, "until_hash": HASH}` or add `--retired HOST=N:HASH`, taking HASH from the `hash` that `store-verify` reports for generation N. Later entries are reported as `after-retirement` and entries the chain does not reach as `unanchored`; neither is restored.
 
 Exit status: 0 success, 1 other failure, 2 usage, 3 the scanner matched, 4 a limit or capacity, 5 verification (signature, chain, digest, wrong identity), 6 the store is busy, 7 refused by a boundary (credential store, denied path, link, wrong owner), 8 transfer failed.
 
@@ -123,7 +123,7 @@ The timer runs `host-cycle` at the profile's interval, and the work account can 
 
 ### Replace a lost host
 
-1. Keep the old host out of service: revoke its mirror credential, provider sessions, VPN identity and any task leases. Its index entries remain valid for restoring. In the trust file, record its last sequence you accept as `{"key": "ed25519:...", "until_seq": N}` (or pass `--retired OLD-HOST=N`), so entries its key might sign later are not restored.
+1. Keep the old host out of service: revoke its mirror credential, provider sessions, VPN identity and any task leases. Its index entries remain valid for restoring. In the trust file, record the last generation you accept and its `hash` from `store-verify` as `{"key": "ed25519:...", "until_seq": N, "until_hash": "..."}` (or pass `--retired OLD-HOST=N:HASH`). Only that entry and the earlier entries its chain reaches are restored, so a stolen key can neither add later generations nor replace earlier ones.
 2. Build the new host as above with a new host name and signing key.
 3. Fetch from the first mirror that works: `many-noah offsite-fetch REMOTE /root/restore/store OLD-HOST --trust-file trust.json`. It falls back to older generations if the newest object is damaged.
 4. `many-noah restore-host /root/restore/store OLD-HOST /var/lib/many-noah/restore/staging --identity owner.agekey --trust-file trust.json --grant acct=dev`. Remove the identity from the host afterwards.

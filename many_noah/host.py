@@ -775,15 +775,19 @@ def _add_path(tar, name, path):
 def _trusted(trust, host):
     """Return (public key, last accepted seq or None) for a host.
 
-    A trust value is a key, or {"key": key, "until_seq": N} for a host that was
-    lost or retired: entries it might sign later are not accepted.
+    A trust value is a key, or {"key": key, "until_seq": N, "until_hash": H}
+    for a host that was lost or retired. Then only entry N with entry hash H
+    and the entries its chain reaches are accepted, so a stolen key can neither
+    add later generations nor replace earlier ones.
     """
     value = trust.get(host) if trust else None
     until = None
     if isinstance(value, dict):
-        if set(value) != {"key", "until_seq"} or type(value["until_seq"]) is not int or value["until_seq"] < 0:
-            raise ValueError("trust entry must be {\"key\": ..., \"until_seq\": N}")
-        value, until = value["key"], value["until_seq"]
+        if (set(value) != {"key", "until_seq", "until_hash"} or type(value["until_seq"]) is not int
+                or value["until_seq"] < 1 or not isinstance(value["until_hash"], str)
+                or not re.fullmatch("[0-9a-f]{64}", value["until_hash"])):
+            raise ValueError("trust entry must be {\"key\": ..., \"until_seq\": N, \"until_hash\": HASH}")
+        value, until = value["key"], (value["until_seq"], value["until_hash"])
     return (parse_public(value) if isinstance(value, str) else value), until
 
 
@@ -808,10 +812,20 @@ def verify_store(store, host, trust, *, check_objects=True):
                 status = "unverified"
             else:
                 key.verify(base64.b64decode(signature, validate=True), b"noah-index/v1\n" + _canonical(entry))
-                status = "signed" if until is None or seq <= until else "after-retirement"
+                status = "signed"
             entries[seq] = {"entry": entry, "status": status, "hash": entry_hash(entry)}
         except (Unverified, ValueError, InvalidSignature, OSError) as error:
             problems.append({"seq": seq, "problem": "signature" if isinstance(error, InvalidSignature) else str(error)})
+    if until is not None:
+        anchored = set()
+        last, expected = until
+        while last in entries and entries[last]["hash"] == expected:
+            anchored.add(last)
+            expected = entries[last]["entry"]["prev"]
+            last -= 1
+        for seq, item in entries.items():
+            if item["status"] == "signed" and seq not in anchored:
+                item["status"] = "after-retirement" if seq > until[0] else "unanchored"
     report = []
     for seq in sorted(entries):
         item = entries[seq]
@@ -828,7 +842,7 @@ def verify_store(store, host, trust, *, check_objects=True):
             object_ok = bool(re.fullmatch(pattern, entry["object"]) and obj.is_file()
                              and obj.stat().st_size == entry["object_bytes"] and sha256_file(obj) == entry["object_sha256"])
         report.append({"seq": seq, "created": entry["created"], "status": item["status"], "chain": prev_ok,
-                       "object": object_ok, "object_bytes": entry["object_bytes"]})
+                       "object": object_ok, "object_bytes": entry["object_bytes"], "hash": item["hash"]})
     seqs = sorted(entries)
     missing = [s for s in range(seqs[0], seqs[-1]) if s not in entries] if seqs else []
     restorable = [r["seq"] for r in report if r["status"] == "signed" and r["object"] is not False and r["chain"] is not False]
