@@ -13,8 +13,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 PROJECT = Path(__file__).resolve().parents[1]
 
 
+# The drill compares file bytes, so the machine's Git settings must not rewrite them
+# (Git for Windows turns on core.autocrlf in its system config, which writes CRLF on checkout).
+GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
 def run(argv, cwd, **kw):
-    return subprocess.run(argv, cwd=cwd, capture_output=True, check=True, timeout=60, **kw).stdout
+    return subprocess.run(argv, cwd=cwd, env=GIT_ENV, capture_output=True, check=True, timeout=60, **kw).stdout
 
 
 def cli(*args):
