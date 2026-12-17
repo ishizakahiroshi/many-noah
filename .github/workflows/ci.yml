@@ -1,0 +1,98 @@
+name: ci
+
+# Runs the checks README and CLAUDE.md ask for before a change: the unit tests and
+# the recovery drill, with the locked dependencies. Workers run on Linux and the
+# example receiver on Windows, and the code has OS-specific paths (file locking,
+# POSIX mode bits), so both run here.
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - 'wt/**'
+      - 'hotfix/**'
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+      - develop
+      - 'wt/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+
+jobs:
+  test:
+    name: tests and recovery drill (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # The requires-python floor and the latest release.
+        python: ['3.11', '3.14']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/test_secrets_scan.py runs scripts/secrets-scan.mjs and is skipped without Node.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+
+      # The receiver refuses a checkpoint without gitleaks on PATH. Install the
+      # official release binary, pinned by version and SHA-256.
+      - name: Install gitleaks (Linux)
+        if: runner.os == 'Linux'
+        env:
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      - name: Install gitleaks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITLEAKS_SHA256: d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "gitleaks_$($env:GITLEAKS_VERSION)_windows_x64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v$($env:GITLEAKS_VERSION)/$archive" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:GITLEAKS_SHA256) { throw "gitleaks archive digest mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP 'gitleaks-bin'
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Show gitleaks version
+        run: gitleaks version
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Unit tests
+        run: uv run --locked python -m unittest discover -s tests
+
+      - name: Recovery drill
+        run: uv run --locked python scripts/recovery_drill.py

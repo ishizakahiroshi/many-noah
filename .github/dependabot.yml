@@ -1,0 +1,9 @@
+version: 2
+updates:
+  # Actions in .github/workflows are pinned to commit SHAs; this proposes the
+  # updates so a pin and its version comment move in a reviewed commit instead
+  # of going stale.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
