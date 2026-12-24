@@ -13,6 +13,24 @@ from .adapters import FixtureGateway
 # reaches logs. The exit status carries the reason. argparse uses 2.
 FAILED, SCANNER_REJECTED, CAPACITY_REACHED, KEY_OR_DATA_MISMATCH, STORE_BUSY = 1, 3, 4, 5, 6
 SQLITE_BUSY, SQLITE_LOCKED = 5, 6  # SQLite primary result codes
+HELP = {
+    "render": "print cloud-init user-data for a worker definition",
+    "doctor": "compare a managed command directory with a worker definition",
+    "queue": "scan a text Git diff and keep it in the sender's spool; prints the generation ID",
+    "send": "write a queued packet to a new file",
+    "list-pending": "list the IDs that wait in a spool",
+    "list-generations": "list the IDs that a vault holds",
+    "list-quarantine": "list the IDs that a quarantine holds",
+    "receive": "check a packet and seal it into the vault",
+    "ingest": "receive through a quarantine that keeps a refused packet",
+    "export": "write a sealed generation to a new file",
+    "import": "add an exported generation to another vault",
+    "restore": "open a generation and write its JSON envelope to a new file",
+    "ack-local": "remove a pending packet after checking the vault on this machine",
+    "receipt": "sign that the vault holds a generation",
+    "ack": "remove a pending packet after checking a signed receipt",
+    "gateway-read": "answer one fixture request from standard input",
+}
 
 
 def failure_status(command, error):
@@ -59,13 +77,15 @@ def main(argv=None):
         "gateway-read": ("database", "worker"),
     }
     for command, fields in definitions.items():
-        sub = commands.add_parser(command)
+        sub = commands.add_parser(command, help=HELP[command], description=HELP[command])
         for field in fields:
             sub.add_argument(field, type=str if field in {"worker", "task", "base", "item"} else Path)
         if command == "queue":
             sub.add_argument("--checks", type=Path, help="JSON file with bounded verification counters")
         if command == "ingest":
             sub.add_argument("input", type=Path, nargs="?", help="staging file, or omit to retry a retained snapshot")
+    parser.epilog = ("Exit status: 0 done, 2 command-line error, 3 the scanner matched the text, 4 at capacity, "
+                     "5 wrong key or altered data, 6 store in use, 1 any other failure. See docs/operations.md.")
     a = parser.parse_args(argv)
     try:
         if a.cmd in {"render", "doctor"}:

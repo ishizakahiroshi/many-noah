@@ -306,6 +306,15 @@ class CommandTests(unittest.TestCase):
         item, path = self.staged(raw)
         return self.cli("receive", self.vault, key or self.key, "worker-a", item, path)
 
+    def test_help_explains_the_commands_and_exit_statuses(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            main(["--help"])
+        self.assertEqual(stop.exception.code, 0)
+        text = " ".join(out.getvalue().split())
+        self.assertIn("restore open a generation and write its JSON envelope to a new file", text)
+        self.assertIn("3 the scanner matched the text", text)
+
     def test_import_restores_a_sealed_generation_without_rescanning(self):
         raw = r.packet("worker-a", "build", BASE, PATCH)
         item = r.hash_bytes(raw)
