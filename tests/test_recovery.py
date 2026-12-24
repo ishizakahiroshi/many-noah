@@ -254,6 +254,30 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, stage), self.item)
             self.assertEqual(len(r.quarantined_ids(quarantine, "worker-a")), 1)
 
+    def test_removed_plaintext_does_not_stay_in_the_store_files(self):
+        quarantine = self.root / "quarantine"
+        source = self.root / "in"
+        # A small packet shares a page with others and a large one spreads over many.
+        for size in (1, 5000):
+            for task in ("received", "discarded"):
+                marker = f"synthetic {task} {size}"
+                patch = PATCH.replace("+restored", "+" + marker * size)
+                item = r.queue(self.spool, "worker-a", task, BASE, patch)
+                source.write_bytes(r.pending(self.spool, "worker-a", item))
+                with without_gitleaks(), self.assertRaises(ValueError):
+                    r.ingest(self.vault, self.key, quarantine, "worker-a", item, source)
+                for store in (self.spool, quarantine):
+                    self.assertIn(marker.encode(), store.read_bytes())
+                r.ingest(self.vault, self.key, quarantine, "worker-a", item, source)
+                r.acknowledge(self.spool, self.vault, self.key, "worker-a", item)
+                if task == "discarded":
+                    with without_gitleaks(), self.assertRaises(ValueError):
+                        r.ingest(self.vault, self.key, quarantine, "worker-a", item, source)
+                    r.discard_quarantined(quarantine, "worker-a", item)
+                for store in (self.spool, quarantine):
+                    with self.subTest(store=store.name, task=task, size=size):
+                        self.assertNotIn(marker.encode(), store.read_bytes())
+
     def test_reads_do_not_create_missing_stores_and_roles_do_not_mix(self):
         with self.assertRaises(sqlite3.OperationalError):
             r.generation(self.vault, "worker-a", self.item)

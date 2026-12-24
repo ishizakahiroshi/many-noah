@@ -169,6 +169,8 @@ def open_store(path, mode):
 def database(path, table, *, create=True):
     # These are trusted local files. Never open SQLite on an inbound network share.
     with closing(open_store(path, "rwc" if create else "rw")) as db:
+        # Overwrite deleted rows, or the plaintext of finished packets stays in the file.
+        db.execute("PRAGMA secure_delete=ON")
         db.execute("BEGIN IMMEDIATE")
         tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('view','table')")
                   if not name.startswith("sqlite_")}
