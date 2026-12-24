@@ -131,6 +131,20 @@ class RecoveryTests(unittest.TestCase):
             r.packet("worker-a", "build", BASE, "diff --git a/x b/x\nindex 1234567..abcdef1 100644\nGIT binary patch\n")
 
 
+    def test_path_check_ignores_the_operators_git_settings_and_surroundings(self):
+        settings = self.root / "gitconfig"
+        settings.write_text("[apply]\n\twhitespace = error\n")
+        surrounding = self.root / "surrounding"  # a home directory kept in Git also holds the temporary folder
+        subprocess.run(["git", "init", "-q", str(surrounding)], check=True)
+        trailing_space = PATCH.replace("+restored", "+restored  ")
+        with tempfile.TemporaryDirectory(dir=surrounding) as inside, tempfile.TemporaryDirectory() as outside:
+            r.check_patch_paths(trailing_space, inside)
+            for extra in ({"GIT_CONFIG_GLOBAL": str(settings)},
+                          {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "apply.whitespace", "GIT_CONFIG_VALUE_0": "error"}):
+                with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
+                    r.check_patch_paths(trailing_space, outside)
+
+
     @unittest.skipUnless(os.name == "nt", "Windows searches the current directory before PATH")
     def test_tools_planted_in_the_current_directory_are_not_started(self):
         inbox = self.root / "inbox"

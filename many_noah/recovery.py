@@ -113,10 +113,15 @@ def trusted_tool(name):
 
 def check_patch_paths(text, directory):
     git = trusted_tool("git")
+    # The operator's Git settings and a repository around the temporary folder
+    # must not change the result (apply.whitespace=error refuses trailing spaces).
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(directory)))
     # numstat reports the destination. Reverse the patch to inspect the source
     # too (including renames). The receiver never applies these bytes.
     for reverse in ([], ["--reverse"]):
-        checked = subprocess.run([git, "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(),
+        checked = subprocess.run([git, "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(), env=env,
                                  cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         if checked.returncode or not checked.stdout.endswith(b"\0"):
             raise ValueError("malformed or empty Git diff")
