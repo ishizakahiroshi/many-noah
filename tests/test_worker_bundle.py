@@ -21,7 +21,9 @@ class WorkerBundleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.cache = self.root / "cache"
-        self.cache.mkdir()
+        # Explicit mode: Ubuntu gives ordinary users umask 002, and the worker rejects
+        # group-writable directories.
+        self.cache.mkdir(mode=0o755)
         self.dest = self.root / "bin"
 
     def apply(self, modules, apply=True):
@@ -148,7 +150,7 @@ class WorkerBundleTests(unittest.TestCase):
 
     def test_unknown_links_files_and_reserved_paths_survive(self):
         config = self.bundle()
-        self.dest.mkdir()
+        self.dest.mkdir(mode=0o755)
         cli, outside = self.dest / "devin", self.root / "other"
         outside.write_bytes(b"other")
         cli.symlink_to(outside)
