@@ -16,7 +16,7 @@ class Refused(ValueError):
 ISSUE_READ = "github.issue.read"
 _ISSUE_STATE = {("example/project", 7): "open", ("example/project", 8): "closed"}
 _STATUS = {"working": "状態：作業中", "attention": "状態：要確認"}
-_WORKER = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_WORKER = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")  # as long as a checkpoint worker name
 
 
 def _worker_ok(value):
