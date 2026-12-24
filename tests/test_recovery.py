@@ -123,13 +123,11 @@ class RecoveryTests(unittest.TestCase):
                     with self.subTest(change=change), self.assertRaisesRegex(ValueError, "regular file"):
                         r.check_patch_paths(change, directory)
 
-
     def test_text_that_mentions_a_binary_patch_is_still_text(self):
         mention = PATCH.replace("+restored", "+GIT binary patch")
         r.unpack(r.packet("worker-a", "build", BASE, mention), "worker-a")
         with self.assertRaisesRegex(ValueError, "text Git diff"):
             r.packet("worker-a", "build", BASE, "diff --git a/x b/x\nindex 1234567..abcdef1 100644\nGIT binary patch\n")
-
 
     def test_path_check_ignores_the_operators_git_settings_and_surroundings(self):
         settings = self.root / "gitconfig"
@@ -143,7 +141,6 @@ class RecoveryTests(unittest.TestCase):
                           {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "apply.whitespace", "GIT_CONFIG_VALUE_0": "error"}):
                 with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
                     r.check_patch_paths(trailing_space, outside)
-
 
     @unittest.skipUnless(os.name == "nt", "Windows searches the current directory before PATH")
     def test_tools_planted_in_the_current_directory_are_not_started(self):
@@ -161,6 +158,21 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(self.vault.exists())
             self.assertEqual(r.receive(self.vault, self.key, "worker-a", self.raw), self.item)
 
+    def test_reads_recover_a_store_left_by_a_crash_during_a_write(self):
+        r.receive(self.vault, self.key, "worker-a", self.raw)
+        crashed = self.root / "crashed"
+        crashed.mkdir()
+        with closing(sqlite3.connect(self.vault, isolation_level=None)) as db:
+            db.execute("PRAGMA cache_size=1")  # spill changed pages into the file before the commit
+            db.execute("BEGIN IMMEDIATE")
+            for n in range(40):
+                db.execute("INSERT INTO generations VALUES ('worker-a',?,?)", (str(n), os.urandom(9000)))
+            for name in ("vault", "vault-journal"):
+                (crashed / name).write_bytes((self.root / name).read_bytes())
+            db.rollback()
+        self.assertEqual(r.list_ids(crashed / "vault", "worker-a", protected=True), [self.item])
+        self.assertEqual(r.decrypt(self.key, "worker-a", self.item,
+                                   r.generation(crashed / "vault", "worker-a", self.item)), self.raw)
 
     def test_spool_and_vault_capacity_preserve_prior_items(self):
         with mock.patch.object(r, "MAX_SPOOL", 1), mock.patch.object(r, "MAX_GENERATIONS", 1):

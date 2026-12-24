@@ -160,6 +160,8 @@ def scan(text):
 
 
 def open_store(path, mode):
+    # Readers use "rw" as well: SQLite has to roll back the journal of a writer that
+    # crashed before anyone can read, and "ro" forbids that. "rw" creates no file.
     return sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=15)
 
 
@@ -212,7 +214,7 @@ def queue(path, worker, task, base, patch, checks=None):
 
 
 def pending(path, worker, item):
-    with closing(open_store(path, "ro")) as db:
+    with closing(open_store(path, "rw")) as db:
         return lookup(db, "pending", worker, item)
 
 
@@ -228,7 +230,7 @@ def quarantined_ids(path, worker):
 def _list_ids(path, worker, table):
     if not path.is_file():
         raise ValueError("unknown local store")
-    with closing(open_store(path, "ro")) as db:
+    with closing(open_store(path, "rw")) as db:
         return [row[0] for row in db.execute(
             f"SELECT id FROM {table} WHERE worker=? ORDER BY rowid", (identifier(worker),))]
 
@@ -324,7 +326,7 @@ def _seal(vault, key, worker, raw):
 
 
 def generation(vault, worker, item):
-    with closing(open_store(vault, "ro")) as db:
+    with closing(open_store(vault, "rw")) as db:
         return lookup(db, "generations", worker, item)
 
 
@@ -342,7 +344,7 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
                 insert(db, "quarantine", worker, observed, raw, MAX_QUARANTINE)
         except CapacityReached:
             if observed == expected and vault.is_file():
-                with closing(open_store(vault, "ro")) as db:
+                with closing(open_store(vault, "rw")) as db:
                     stored = db.execute("SELECT data FROM generations WHERE worker=? AND id=?",
                                         (worker, expected)).fetchone()
                 if stored is not None:
@@ -353,7 +355,7 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
             raise ValueError("unexpected checkpoint digest; snapshot retained")
     row = None
     if quarantine.exists():
-        with closing(open_store(quarantine, "ro")) as db:
+        with closing(open_store(quarantine, "rw")) as db:
             row = db.execute("SELECT data FROM quarantine WHERE worker=? AND id=?", (worker, expected)).fetchone()
     if row is None:
         # Another successful receiver may have promoted and removed this row.
