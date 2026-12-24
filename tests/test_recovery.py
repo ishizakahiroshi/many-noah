@@ -118,6 +118,13 @@ class RecoveryTests(unittest.TestCase):
                         r.check_patch_paths(change, directory)
 
 
+    def test_text_that_mentions_a_binary_patch_is_still_text(self):
+        mention = PATCH.replace("+restored", "+GIT binary patch")
+        r.unpack(r.packet("worker-a", "build", BASE, mention), "worker-a")
+        with self.assertRaisesRegex(ValueError, "text Git diff"):
+            r.packet("worker-a", "build", BASE, "diff --git a/x b/x\nindex 1234567..abcdef1 100644\nGIT binary patch\n")
+
+
     def test_spool_and_vault_capacity_preserve_prior_items(self):
         with mock.patch.object(r, "MAX_SPOOL", 1), mock.patch.object(r, "MAX_GENERATIONS", 1):
             r.queue(self.spool, "worker-a", "build", BASE, PATCH)

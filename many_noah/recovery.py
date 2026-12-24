@@ -75,7 +75,7 @@ def packet(worker, task, base, patch, checks=None):
         raise ValueError("invalid Git base")
     if not isinstance(patch, str) or len(patch.encode("utf-8")) > MAX_PATCH:
         raise ValueError("invalid patch size")
-    if not patch.startswith("diff --git ") or "\0" in patch or "GIT binary patch" in patch:
+    if not patch.startswith("diff --git ") or "\0" in patch or "\nGIT binary patch" in patch:
         raise ValueError("a text Git diff is required")
     body = {"v": 1, "worker": worker, "task": task, "base": base, "patch": patch}
     if checks is not None:
