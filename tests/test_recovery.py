@@ -358,6 +358,48 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(self.cli("import", fresh, self.key, "worker-a", item, sealed), (1, "", FAILED))
         self.assertFalse(fresh.exists())
 
+    def test_discard_makes_room_by_removing_one_named_packet(self):
+        quarantine = self.root / "quarantine"
+
+        def ingest(raw):
+            item, path = self.staged(raw)
+            return self.cli("ingest", self.vault, self.key, quarantine, "worker-a", item, path)
+
+        def leaked(task):
+            return r.packet("worker-a", task, BASE, PATCH.replace("+restored", "+" + SYNTHETIC_TOKEN))
+
+        def retained():
+            return json.loads(self.cli("list-quarantine", quarantine, "worker-a")[1])
+
+        refused = [leaked("first"), leaked("second")]
+        first, second = map(r.hash_bytes, refused)
+        good = r.packet("worker-a", "build", BASE, PATCH)
+        with mock.patch.object(r, "MAX_QUARANTINE", 2):
+            for raw in refused:
+                self.assertEqual(ingest(raw)[0], 3)
+            self.assertEqual(ingest(good), (4, "", FAILED))
+            # Another worker, an unknown, shortened or pattern ID removes nothing.
+            for worker, item in (("worker-b", first), ("worker-a", "0" * 64), ("worker-a", first[:12]), ("worker-a", "%")):
+                self.assertEqual(self.cli("discard-quarantined", quarantine, worker, item), (1, "", FAILED))
+            self.assertEqual(retained(), [first, second])
+            self.assertEqual(self.cli("discard-quarantined", quarantine, "worker-a", first), (0, "", ""))
+            self.assertEqual(retained(), [second])
+            self.assertEqual(ingest(good), (0, r.hash_bytes(good) + "\n", ""))
+        self.assertEqual(self.cli("discard-quarantined", quarantine, "worker-a", first), (1, "", FAILED))
+
+    def test_discard_touches_no_other_store_and_creates_none(self):
+        raw = r.packet("worker-a", "build", BASE, PATCH)
+        item = r.hash_bytes(raw)
+        self.assertEqual(self.receive(raw)[0], 0)
+        spool = self.root / "spool"
+        r.queue(spool, "worker-a", "build", BASE, PATCH)
+        missing = self.root / "missing"
+        for store in (self.vault, spool, missing):
+            self.assertEqual(self.cli("discard-quarantined", store, "worker-a", item), (1, "", FAILED))
+        self.assertEqual(r.list_ids(self.vault, "worker-a", protected=True), [item])
+        self.assertEqual(r.list_ids(spool, "worker-a", protected=False), [item])
+        self.assertFalse(missing.exists())
+
     def test_failure_reasons_have_distinct_exit_statuses(self):
         leaked = r.packet("worker-a", "leak", BASE, PATCH.replace("+restored", "+" + SYNTHETIC_TOKEN))
         self.assertEqual(self.receive(leaked), (3, "", FAILED))

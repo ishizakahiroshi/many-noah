@@ -371,6 +371,14 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
     return item
 
 
+def discard_quarantined(path, worker, item):
+    """Remove one refused snapshot that the operator has reviewed."""
+    associated_data(worker, item)
+    with database(path, "quarantine", create=False) as db:
+        if not db.execute("DELETE FROM quarantine WHERE worker=? AND id=?", (worker, item)).rowcount:
+            raise ValueError("unknown checkpoint")
+
+
 def acknowledge(spool, vault, key, worker, item):
     # Trusted local demonstration. An untrusted worker gets no vault mount or key.
     confirmed = decrypt(key, worker, item, generation(vault, worker, item))

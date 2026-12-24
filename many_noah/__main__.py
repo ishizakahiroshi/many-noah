@@ -21,6 +21,7 @@ HELP = {
     "list-pending": "list the IDs that wait in a spool",
     "list-generations": "list the IDs that a vault holds",
     "list-quarantine": "list the IDs that a quarantine holds",
+    "discard-quarantined": "permanently remove one refused packet from a quarantine",
     "receive": "check a packet and seal it into the vault",
     "ingest": "receive through a quarantine that keeps a refused packet",
     "export": "write a sealed generation to a new file",
@@ -66,6 +67,7 @@ def main(argv=None):
         "list-pending": ("spool", "worker"),
         "list-generations": ("vault", "worker"),
         "list-quarantine": ("quarantine", "worker"),
+        "discard-quarantined": ("quarantine", "worker", "item"),
         "receive": ("vault", "key", "worker", "item", "input"),
         "ingest": ("vault", "key", "quarantine", "worker", "item"),
         "export": ("vault", "worker", "item", "out"),
@@ -105,6 +107,8 @@ def main(argv=None):
             print(json.dumps(r.list_ids(a.vault, a.worker, protected=True)))
         elif a.cmd == "list-quarantine":
             print(json.dumps(r.quarantined_ids(a.quarantine, a.worker)))
+        elif a.cmd == "discard-quarantined":
+            r.discard_quarantined(a.quarantine, a.worker, a.item)
         elif a.cmd == "receive":
             raw = r.bounded_read(a.input, r.MAX_PACKET, incoming=True)
             if r.hash_bytes(raw) != a.item:
