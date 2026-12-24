@@ -1,6 +1,7 @@
 """Bounded text checkpoints. Operators own the paths, worker identity and vault keys."""
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,11 @@ MAX_GENERATIONS = 64
 MAX_QUARANTINE = 8
 PLAIN_FILE_HEADER = re.compile(r"(?:(?:old|new|new file|deleted file) mode 100(?:644|755)"
                                r"|index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?)\r?")
+# The lines that "git apply" reads as part of a header after "diff --git".
+GIT_HEADER = ("old mode ", "new mode ", "deleted file mode ", "new file mode ", "copy from ", "copy to ",
+              "rename old ", "rename new ", "rename from ", "rename to ", "similarity index ",
+              "dissimilarity index ", "index ", "--- ", "+++ ")
+HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 
 
 class CapacityReached(ValueError):
@@ -38,6 +44,10 @@ class CapacityReached(ValueError):
 
 class ScannerRejected(ValueError):
     """The trusted scanner matched the text. Keep the input for operator review."""
+
+
+class MissingFileType(ValueError):
+    """Git would apply a content change to a symbolic link as readily as to a file."""
 
 
 def identifier(value):
@@ -143,6 +153,36 @@ def check_patch_paths(text, directory):
             raise ValueError("expected a regular file change")
 
 
+def require_file_types(text, base):
+    """Refuse a content change whose header does not say that it edits a regular file.
+
+    Git then takes the type from the checkout, so the change could redirect a link
+    without a sign in the patch. Call this on text that check_patch_paths accepted:
+    Git has verified the hunk lengths, and every stated type is a regular file.
+    """
+    # Git ignores an index line, and its mode, when a hash is longer than the repository's.
+    digest = f"[0-9a-f]{{1,{len(base)}}}"
+    states_type = re.compile(rf"(?:(?:old|new file|deleted file) mode|index {digest}\.\.{digest}) 100(?:644|755)\r?")
+    in_header = typed = False
+    old = new = 0  # lines left in the current hunk
+    for line in text.split("\n"):
+        if old > 0 or new > 0:
+            old -= line[:1] not in ("+", "\\")
+            new -= line[:1] not in ("-", "\\")
+        elif line.startswith("diff --git "):
+            in_header, typed = True, False
+        elif line.startswith("@@ -"):
+            counts = HUNK.match(line)
+            if not typed or not counts:
+                raise MissingFileType("a content change must state its file type")
+            in_header = False
+            old, new = (1 if n is None else int(n) for n in counts.groups())
+        elif in_header and line.startswith(GIT_HEADER):
+            typed = typed or states_type.fullmatch(line) is not None
+        elif in_header or not line.startswith("\\"):  # "\ No newline" may follow a hunk
+            in_header = typed = False
+
+
 def scan(text):
     executable = trusted_tool("gitleaks")
     # No repo-local scan configuration or allow annotations from the worker.
@@ -207,6 +247,7 @@ def insert(db, table, worker, item, data, capacity):
 def queue(path, worker, task, base, patch, checks=None):
     raw = packet(worker, task, base, patch, checks)
     scan(patch)
+    require_file_types(patch, base)
     item = hash_bytes(raw)
     with database(path, "pending") as db:
         if db.execute("SELECT 1 FROM pending WHERE worker<>?", (worker,)).fetchone():
@@ -285,6 +326,7 @@ def decrypt(key, worker, item, sealed):
 def receive(vault, key, worker, raw):
     doc = unpack(raw, worker)
     scan(doc["patch"])
+    require_file_types(doc["patch"], doc["base"])
     return _seal(vault, key, worker, raw)
 
 
@@ -294,13 +336,23 @@ def import_generation(vault, key, worker, item, sealed):
     Only scanned checkpoints are ever sealed, and AES-GCM authenticates this one
     as such, so it is not scanned for secrets again: newer scanner rules or an
     unavailable scanner on the recovery machine must not block recovery. The Git
-    path and mode check still runs; it needs only Git. Review the restored patch
-    before applying it.
+    path and mode check still runs; it needs only Git. A patch without file types
+    was accepted by earlier receivers, so it gets a warning. Review the restored
+    patch before applying it.
     """
     raw = decrypt(key, worker, item, sealed)
+    doc = unpack(raw, worker)
     with tempfile.TemporaryDirectory() as isolated:
-        check_patch_paths(unpack(raw, worker)["patch"], isolated)
-    return _seal(vault, key, worker, raw)
+        check_patch_paths(doc["patch"], isolated)
+    _seal(vault, key, worker, raw)
+    try:
+        require_file_types(doc["patch"], doc["base"])
+    except MissingFileType:
+        # Without a logging setup this fixed sentence goes to standard error.
+        logging.getLogger(__name__).warning(
+            "warning: the patch changes a file without stating its type; "
+            "check that it does not redirect a symbolic link of the base before applying it")
+    return item
 
 
 def _seal(vault, key, worker, raw):

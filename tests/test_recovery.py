@@ -21,9 +21,12 @@ from many_noah import worker as w
 from many_noah.__main__ import main
 
 
-PATCH = "diff --git a/readme b/readme\n--- a/readme\n+++ b/readme\n@@ -1 +1 @@\n-hello\n+restored\n"
+UNTYPED = "diff --git a/readme b/readme\n--- a/readme\n+++ b/readme\n@@ -1 +1 @@\n-hello\n+restored\n"
+PATCH = UNTYPED.replace("--- a/readme", "index 1234567..abcdef1 100644\n--- a/readme")
 BASE = "1" * 40
 FAILED = "operation failed; verify inputs, capacity, key and trusted scanner\n"
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")} | {
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 # Assembled at run time so the source holds no token-shaped literal.
 SYNTHETIC_TOKEN = "gh" + "p_" + r.hash_bytes(b"synthetic scanner regression")[:36]
 
@@ -125,6 +128,92 @@ class RecoveryTests(unittest.TestCase):
                                template.format("100644").replace(header, "index 0000000..1234567 " + spelling)):
                     with self.subTest(change=change), self.assertRaisesRegex(ValueError, "regular file"):
                         r.check_patch_paths(change, directory)
+
+    def test_refuses_a_content_change_that_does_not_state_its_file_type(self):
+        def git(*args, text=None):
+            return subprocess.run(["git", *args], cwd=self.root, env=GIT_ENV, input=text and text.encode(),
+                                  capture_output=True)
+
+        git("init", "-q")
+        blob = git("hash-object", "-w", "--stdin", text="../inside").stdout.decode().strip()
+        entry = f"120000,{blob},link"
+
+        def git_redirects_link(patch):
+            git("read-tree", "--empty")
+            git("update-index", "--add", "--cacheinfo", entry)
+            done = git("apply", "--cached", "-", text=patch).returncode == 0
+            return done and git("cat-file", "blob", ":link").stdout == b"../../outside"
+
+        header = "diff --git a/link b/link\n"
+        hunk = ("--- a/link\n+++ b/link\n@@ -1 +1 @@\n-../inside\n\\ No newline at end of file\n"
+                "+../../outside\n\\ No newline at end of file\n")
+        index = "index 1234567..abcdef1"
+        typed = header + index + " 100644\n" + hunk
+        other = typed.replace("link", "other")
+        added = "diff --git a/new b/new\nnew file mode 100644\n" + index + "\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+x\n"
+        redirects = {
+            "no index line": header + hunk,
+            "no mode": header + index + "\n" + hunk,
+            "no mode, CRLF header": header + index + "\r\n" + hunk,
+            # Git ignores the whole index line when a hash is longer than the repository's.
+            "long old hash": header + "index " + "a" * 41 + "..abcdef1 100644\n" + hunk,
+            "long new hash": header + "index abcdef1.." + "a" * 41 + " 100644\n" + hunk,
+            "after a typed file": added + header + hunk,
+            "without a Git header": added + hunk,
+            "a type outside the header": added + index + " 100644\n" + hunk,
+            "a type before a separator": "diff --git a/x b/x\nnew file mode 100644\nseparator\n" + hunk,
+            "a type after a backslash": "diff --git a/x b/x\n\\ x\nold mode 100644\n" + hunk,
+            "a type inside the text": (added + header + hunk).replace(
+                "@@ -0,0 +1 @@\n+x\n", "@@ -0,0 +1,2 @@\n+x\n+" + index + " 100644\n"),
+        }
+        for name, patch in redirects.items():
+            with self.subTest(name):
+                self.assertTrue(git_redirects_link(patch))
+                r.check_patch_paths(patch, self.root)
+                with mock.patch.object(r, "scan"):  # the scanner has nothing to add for each spelling
+                    with self.assertRaisesRegex(ValueError, "file type"):
+                        r.queue(self.spool, "worker-a", "build", BASE, patch)
+                    with self.assertRaisesRegex(ValueError, "file type"):
+                        r.receive(self.vault, self.key, "worker-a", r.packet("worker-a", "build", BASE, patch))
+        self.assertFalse(self.spool.exists() or self.vault.exists())
+        # A stated regular file type makes Git refuse to touch the link.
+        for patch in (typed, typed.replace(index + " 100644", "old mode 100644\nnew mode 100755\n" + index)):
+            r.require_file_types(patch, BASE)
+            self.assertFalse(git_redirects_link(patch))
+        r.require_file_types(added + other + typed, BASE)
+
+    def test_accepts_the_types_that_git_diff_writes(self):
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+                                  cwd=source, env=GIT_ENV, check=True, capture_output=True).stdout.decode()
+
+        for algorithm, length in (("sha1", 40), ("sha256", 64)):
+            source = self.root / algorithm
+            source.mkdir()
+            git("init", "-q", "--object-format=" + algorithm)
+            text = [f"line {n}\n" for n in range(40)]
+            for name in ("changed", "removed", "renamed", "script"):
+                (source / name).write_bytes("".join([name + "\n", *text]).encode())
+            (source / "emptied").write_bytes(b"")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            text[2], text[30] = "-- a/link\n", "@@ -1 +1 @@\n"
+            (source / "changed").write_bytes("".join(["changed\n", *text]).rstrip().encode())
+            (source / "renamed").rename(source / "moved")
+            (source / "moved").write_bytes("".join(["moved\n", *text]).encode())
+            (source / "removed").unlink()
+            (source / "emptied").unlink()
+            (source / "script").write_bytes("".join(["script\n", *text]).encode())
+            (source / "added").write_bytes(b"new\n")
+            git("add", "-A")
+            git("update-index", "--chmod=+x", "script")
+            base = git("rev-parse", "HEAD").strip()
+            self.assertEqual(len(base), length)
+            for options in ([], ["--full-index"], ["-U0"], ["--no-renames"]):
+                with self.subTest(algorithm=algorithm, options=options):
+                    patch = git("diff", "--cached", *options, base)
+                    self.assertIn("old mode 100644", patch)
+                    r.require_file_types(patch, base)
 
     def test_text_that_mentions_a_binary_patch_is_still_text(self):
         mention = PATCH.replace("+restored", "+GIT binary patch")
@@ -423,6 +512,22 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(r.list_ids(self.vault, "worker-a", protected=True), [item])
         self.assertEqual(r.list_ids(spool, "worker-a", protected=False), [item])
         self.assertFalse(missing.exists())
+
+    def test_import_warns_about_an_old_generation_without_file_types(self):
+        old = r.packet("worker-a", "old", BASE, UNTYPED)
+        item = r.hash_bytes(old)
+        self.assertEqual(self.receive(old), (1, "", FAILED))
+        r._seal(self.vault, self.key.read_bytes(), "worker-a", old)  # as an earlier receiver stored it
+        sealed = self.root / "old.sealed"
+        self.assertEqual(self.cli("export", self.vault, "worker-a", item, sealed)[0], 0)
+        fresh = self.root / "replacement-vault"
+        for _ in range(2):
+            code, out, err = self.cli("import", fresh, self.key, "worker-a", item, sealed)
+            self.assertEqual((code, out), (0, item + "\n"))
+            self.assertRegex(err, r"\Awarning: [^\n]*symbolic link[^\n]*\n\Z")
+        restored = self.root / "restored"
+        self.assertEqual(self.cli("restore", fresh, self.key, "worker-a", item, restored), (0, "", ""))
+        self.assertEqual(restored.read_bytes(), old)
 
     def test_failure_reasons_have_distinct_exit_statuses(self):
         leaked = r.packet("worker-a", "leak", BASE, PATCH.replace("+restored", "+" + SYNTHETIC_TOKEN))
