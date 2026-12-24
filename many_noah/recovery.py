@@ -28,6 +28,8 @@ MAX_PACKET = 7 * MAX_PATCH
 MAX_SPOOL = 8
 MAX_GENERATIONS = 64
 MAX_QUARANTINE = 8
+PLAIN_FILE_HEADER = re.compile(r"(?:(?:old|new|new file|deleted file) mode 100(?:644|755)"
+                               r"|index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?)\r?")
 
 
 class CapacityReached(ValueError):
@@ -119,10 +121,11 @@ def check_patch_paths(text, directory):
                         or windows_reserved(part)):
                     raise ValueError("expected a portable repository-relative file path")
     for line in text.split("\n"):
-        if line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index ")):
-            mode = line.rsplit(" ", 1)[-1]
-            if re.fullmatch(r"[0-7]{6}", mode) and mode not in {"100644", "100755"}:
-                raise ValueError("expected a regular file change")
+        # Git reads other spellings of a mode too, such as a leading zero or text
+        # after a space. Accept only what Git writes.
+        if (line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index "))
+                and not PLAIN_FILE_HEADER.fullmatch(line)):
+            raise ValueError("expected a regular file change")
 
 
 def scan(text):

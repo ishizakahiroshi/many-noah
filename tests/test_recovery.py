@@ -104,6 +104,20 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "regular file"):
                 r.check_patch_paths(link_change, directory)
 
+    def test_refuses_every_mode_spelling_that_git_reads_as_a_link(self):
+        template = ("diff --git a/link b/link\nnew file mode {}\nindex 0000000..1234567\n--- /dev/null\n+++ b/link\n"
+                    "@@ -0,0 +1 @@\n+../outside\n\\ No newline at end of file\n")
+        header = "new file mode 100644\nindex 0000000..1234567"
+        with tempfile.TemporaryDirectory() as directory:
+            r.check_patch_paths(template.format("100644"), directory)
+            r.check_patch_paths(template.replace("\n", "\r\n").format("100644"), directory)
+            for spelling in ("120000", "120000 ", "120000\t", "120000\r", " 120000", "0120000", "+120000", "120000 100644"):
+                for change in (template.format(spelling),
+                               template.format("100644").replace(header, "index 0000000..1234567 " + spelling)):
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, "regular file"):
+                        r.check_patch_paths(change, directory)
+
+
     def test_spool_and_vault_capacity_preserve_prior_items(self):
         with mock.patch.object(r, "MAX_SPOOL", 1), mock.patch.object(r, "MAX_GENERATIONS", 1):
             r.queue(self.spool, "worker-a", "build", BASE, PATCH)
