@@ -5,8 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -389,6 +392,70 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.cli("restore", self.root / "missing", self.key, "worker-a", first_item,
                                   self.root / "out")[:2], (1, ""))
         self.assertEqual(self.cli("export", self.vault, "worker-a", "0" * 64, self.root / "none")[:2], (1, ""))
+
+
+class RunbookTests(unittest.TestCase):
+    """The commands that the documents tell an operator to type."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def documented(self, name, pattern):
+        text = (Path(__file__).parent.parent / "docs" / name).read_text(encoding="utf-8")
+        return [shlex.split(command) for command in re.findall(pattern, text, re.MULTILINE)]
+
+    def test_diff_commands_ignore_personal_git_settings(self):
+        settings = self.root / "gitconfig"
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(settings))
+
+        def git(*args, cwd):
+            return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
+
+        source, clean, patch = self.root / "source", self.root / "clean", self.root / "patch"
+        folder = source / "folder"
+        folder.mkdir(parents=True)
+        lines = [f"line {n}\n" for n in range(8)]
+        (folder / "tracked").write_bytes("".join(lines).encode())
+        git("init", "-q", cwd=source)
+        git("add", ".", cwd=source)
+        git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "base", cwd=source)
+        git("clone", "-q", str(source), str(clean), cwd=self.root)
+        base = git("rev-parse", "HEAD", cwd=source).strip()
+        lines[3] = "edited\n"
+        (folder / "tracked").write_bytes("".join(lines).encode())
+        (folder / "added").write_bytes(b"new\n")
+        git("add", "--intent-to-add", "folder/added", cwd=source)
+
+        values = {"BASE": [base], "<base>": [base], "FILES": ["tracked", "added"],
+                  "<chosen-tracked-file>": ["tracked"], "<chosen-new-file>": ["added"]}
+        pattern = r"`git ((?:--literal-pathspecs )?diff [^`]*--output=[^`]*)`"
+        for name in ("operations.md", "first-deployment.md"):
+            [command] = self.documented(name, pattern)
+            args = [arg for word in command for arg in
+                    ([f"--output={patch}"] if word.startswith("--output=") else values.get(word, [word]))]
+            for setting in ("context = 0", "relative = true", "noprefix = true", "mnemonicPrefix = true", None):
+                settings.write_text(f"[diff]\n\t{setting}\n" if setting else "[color]\n\tdiff = always\n")
+                with self.subTest(document=name, setting=setting):
+                    git(*args, cwd=folder)
+                    r.check_patch_paths(patch.read_bytes().decode(), self.root)
+                    subprocess.run(["git", "apply", "--check", str(patch)], cwd=clean, env=env, check=True)
+
+    def test_python_commands_do_not_load_modules_from_the_current_directory(self):
+        commands = self.documented("operations.md", r"python ((?:-I )?-c \"[^\"]*\"[A-Z_ ]*)")
+        self.assertEqual(len(commands), 3)
+        for name in ("json", "cryptography"):
+            (self.root / (name + ".py")).write_text("raise SystemExit('planted module loaded')\n")
+        (self.root / "NEW_FILE").write_bytes(r.packet("worker-a", "build", BASE, PATCH))
+        for command in commands:
+            with self.subTest(command=command):
+                done = subprocess.run([sys.executable, *command], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual((self.root / "PATCH").read_bytes(), PATCH.encode())
+        for name in ("KEY", "SIGNER", "VERIFIER"):
+            self.assertEqual((self.root / name).stat().st_size, 32)
 
 
 class WorkerTests(unittest.TestCase):
