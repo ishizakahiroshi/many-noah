@@ -102,11 +102,21 @@ def unpack(raw, worker):
     return doc
 
 
+def trusted_tool(name):
+    # Windows looks in the current directory before PATH, and an operator may stand
+    # in a folder that a worker can write to. Only an absolute PATH entry counts.
+    found = shutil.which(name)
+    if not found or not os.path.isabs(found):
+        raise ValueError(f"receiver requires {name} on its trusted PATH")
+    return found
+
+
 def check_patch_paths(text, directory):
+    git = trusted_tool("git")
     # numstat reports the destination. Reverse the patch to inspect the source
     # too (including renames). The receiver never applies these bytes.
     for reverse in ([], ["--reverse"]):
-        checked = subprocess.run(["git", "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(),
+        checked = subprocess.run([git, "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(),
                                  cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         if checked.returncode or not checked.stdout.endswith(b"\0"):
             raise ValueError("malformed or empty Git diff")
@@ -129,9 +139,7 @@ def check_patch_paths(text, directory):
 
 
 def scan(text):
-    executable = shutil.which("gitleaks")
-    if not executable:
-        raise ValueError("receiver requires gitleaks on its trusted PATH")
+    executable = trusted_tool("gitleaks")
     # No repo-local scan configuration or allow annotations from the worker.
     with tempfile.TemporaryDirectory() as isolated:
         check_patch_paths(text, isolated)

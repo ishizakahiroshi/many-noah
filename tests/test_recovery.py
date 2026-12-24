@@ -25,6 +25,12 @@ FAILED = "operation failed; verify inputs, capacity, key and trusted scanner\n"
 SYNTHETIC_TOKEN = "gh" + "p_" + r.hash_bytes(b"synthetic scanner regression")[:36]
 
 
+def without_gitleaks():
+    """A machine that has Git and no scanner."""
+    find = r.shutil.which
+    return mock.patch.object(r.shutil, "which", lambda name: None if name == "gitleaks" else find(name))
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -89,7 +95,7 @@ class RecoveryTests(unittest.TestCase):
         bad = r.packet("worker-a", "build", BASE, "diff --git a/a b/b\n")
         with self.assertRaises(ValueError):
             r.receive(self.vault, self.key, "worker-a", bad)
-        with mock.patch.object(r.shutil, "which", return_value=None), self.assertRaises(ValueError):
+        with without_gitleaks(), self.assertRaises(ValueError):
             r.receive(self.vault, self.key, "worker-a", self.raw)
         private = "gh" + "p_" + r.hash_bytes(b"synthetic scanner regression")[:36]
         with self.assertRaisesRegex(ValueError, "scanner"):
@@ -123,6 +129,23 @@ class RecoveryTests(unittest.TestCase):
         r.unpack(r.packet("worker-a", "build", BASE, mention), "worker-a")
         with self.assertRaisesRegex(ValueError, "text Git diff"):
             r.packet("worker-a", "build", BASE, "diff --git a/x b/x\nindex 1234567..abcdef1 100644\nGIT binary patch\n")
+
+
+    @unittest.skipUnless(os.name == "nt", "Windows searches the current directory before PATH")
+    def test_tools_planted_in_the_current_directory_are_not_started(self):
+        inbox = self.root / "inbox"
+        inbox.mkdir()
+        program = (Path(os.environ["SystemRoot"]) / "System32/whoami.exe").read_bytes()
+        with contextlib.chdir(inbox), mock.patch.dict(os.environ):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            for name in ("git", "gitleaks"):
+                planted = inbox / (name + ".exe")
+                planted.write_bytes(program)
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + " on its trusted PATH"):
+                    r.receive(self.vault, self.key, "worker-a", self.raw)
+                planted.unlink()
+            self.assertFalse(self.vault.exists())
+            self.assertEqual(r.receive(self.vault, self.key, "worker-a", self.raw), self.item)
 
 
     def test_spool_and_vault_capacity_preserve_prior_items(self):
@@ -163,7 +186,7 @@ class RecoveryTests(unittest.TestCase):
         staging = self.root / "incoming"
         quarantine = self.root / "quarantine"
         staging.write_bytes(self.raw)
-        with mock.patch.object(r.shutil, "which", return_value=None), self.assertRaises(ValueError):
+        with without_gitleaks(), self.assertRaises(ValueError):
             r.ingest(self.vault, self.key, quarantine, "worker-a", self.item, staging)
         self.assertEqual(r.quarantined_ids(quarantine, "worker-a"), [self.item])
         staging.write_bytes(b"changed at source")
@@ -266,7 +289,7 @@ class CommandTests(unittest.TestCase):
         fresh = self.root / "replacement-vault"
         # The recovery machine's scanner has newer rules that match, or is unavailable.
         for scanner in (mock.patch.object(r, "scan", side_effect=ValueError("checkpoint rejected by scanner")),
-                        mock.patch.object(r.shutil, "which", return_value=None)):
+                        without_gitleaks()):
             with scanner:
                 self.assertEqual(self.cli("import", fresh, self.key, "worker-a", item, sealed), (0, item + "\n", ""))
         restored = self.root / "restored"
@@ -293,7 +316,7 @@ class CommandTests(unittest.TestCase):
         sealed = self.root / "old.sealed"
         self.assertEqual(self.cli("export", self.vault, "worker-a", item, sealed)[0], 0)
         fresh = self.root / "replacement-vault"
-        with mock.patch.object(r.shutil, "which", return_value=None):
+        with without_gitleaks():
             self.assertEqual(self.cli("import", fresh, self.key, "worker-a", item, sealed), (1, "", FAILED))
         self.assertFalse(fresh.exists())
 
