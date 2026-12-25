@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -134,6 +135,28 @@ class WorkerBundleTests(unittest.TestCase):
         with mock.patch.object(w.os, "fsync", record_fsync), mock.patch.object(Path, "rename", record_rename):
             self.assertEqual(self.apply(self.bundle())["devin"], "install")
         self.assertEqual(sorted(published), [("devin", 7, 7), ("manual.md", 6, 6)])
+
+    def test_removing_an_emptied_generation_repairs_the_install(self):
+        # The operations guide gives these steps for files that a power loss left empty.
+        old, new = self.bundle(), self.bundle(b"updated")
+        link = self.dest / "devin"
+        for linked in (True, False):  # the loss can come before the link moves to the new generation
+            with self.subTest(linked=linked):
+                self.apply(old)
+                self.apply(new)
+                emptied = link.resolve().parents[1]
+                if not linked:
+                    self.apply(old)
+                for file in emptied.rglob("*"):
+                    if file.is_file():
+                        file.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "bundle generation differs from pinned artifact"):
+                    self.apply(new)
+                shutil.rmtree(emptied)
+                if linked:
+                    link.unlink()
+                self.assertEqual(self.apply(new)["devin"], "install")
+                self.assertEqual(link.read_bytes(), b"updated")
 
     def test_corrupt_new_archive_keeps_old_release(self):
         self.apply(self.bundle())
