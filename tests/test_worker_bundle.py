@@ -114,6 +114,27 @@ class WorkerBundleTests(unittest.TestCase):
                 finally:
                     path.chmod(old)
 
+    def test_bundle_files_reach_the_disk_before_the_generation_is_named(self):
+        synced, published = {}, []
+        fsync, rename = os.fsync, Path.rename
+
+        def record_fsync(fd):
+            fsync(fd)
+            info = os.fstat(fd)
+            synced[info.st_dev, info.st_ino] = info.st_size
+
+        def record_rename(path, target):
+            # A power loss after this rename may keep the name without unsynced content.
+            for file in path.rglob("*"):
+                if file.is_file():
+                    info = file.stat()
+                    published.append((file.name, info.st_size, synced.get((info.st_dev, info.st_ino))))
+            return rename(path, target)
+
+        with mock.patch.object(w.os, "fsync", record_fsync), mock.patch.object(Path, "rename", record_rename):
+            self.assertEqual(self.apply(self.bundle())["devin"], "install")
+        self.assertEqual(sorted(published), [("devin", 7, 7), ("manual.md", 6, 6)])
+
     def test_corrupt_new_archive_keeps_old_release(self):
         self.apply(self.bundle())
         update = self.bundle(b"update")
