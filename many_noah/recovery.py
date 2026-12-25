@@ -153,7 +153,7 @@ def check_patch_paths(text, directory):
             raise ValueError("expected a regular file change")
 
 
-def require_file_types(text, base):
+def require_file_types(text):
     """Refuse a content change whose header does not say that it edits a regular file.
 
     Git then takes the type from the checkout, so the change could redirect a link
@@ -161,8 +161,10 @@ def require_file_types(text, base):
     Git has verified the hunk lengths, and every stated type is a regular file.
     """
     # Git ignores an index line, and its mode, when a hash is longer than the repository's.
-    digest = f"[0-9a-f]{{1,{len(base)}}}"
-    states_type = re.compile(rf"(?:(?:old|new file|deleted file) mode|index {digest}\.\.{digest}) 100(?:644|755)\r?")
+    # The base does not tell which repository that is: the sender writes it, and Git
+    # resolves a SHA-1 name with 24 more digits. Accept only what SHA-1 Git reads too.
+    states_type = re.compile(r"(?:(?:old|new file|deleted file) mode|index [0-9a-f]{1,40}\.\.[0-9a-f]{1,40})"
+                             r" 100(?:644|755)\r?")
     in_header = typed = False
     old = new = 0  # lines left in the current hunk
     for line in text.split("\n"):
@@ -247,7 +249,7 @@ def insert(db, table, worker, item, data, capacity):
 def queue(path, worker, task, base, patch, checks=None):
     raw = packet(worker, task, base, patch, checks)
     scan(patch)
-    require_file_types(patch, base)
+    require_file_types(patch)
     item = hash_bytes(raw)
     with database(path, "pending") as db:
         if db.execute("SELECT 1 FROM pending WHERE worker<>?", (worker,)).fetchone():
@@ -326,7 +328,7 @@ def decrypt(key, worker, item, sealed):
 def receive(vault, key, worker, raw):
     doc = unpack(raw, worker)
     scan(doc["patch"])
-    require_file_types(doc["patch"], doc["base"])
+    require_file_types(doc["patch"])
     return _seal(vault, key, worker, raw)
 
 
@@ -346,7 +348,7 @@ def import_generation(vault, key, worker, item, sealed):
         check_patch_paths(doc["patch"], isolated)
     _seal(vault, key, worker, raw)
     try:
-        require_file_types(doc["patch"], doc["base"])
+        require_file_types(doc["patch"])
     except MissingFileType:
         # Without a logging setup this fixed sentence goes to standard error.
         logging.getLogger(__name__).warning(

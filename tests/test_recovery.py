@@ -158,6 +158,7 @@ class RecoveryTests(unittest.TestCase):
             # Git ignores the whole index line when a hash is longer than the repository's.
             "long old hash": header + "index " + "a" * 41 + "..abcdef1 100644\n" + hunk,
             "long new hash": header + "index abcdef1.." + "a" * 41 + " 100644\n" + hunk,
+            "SHA-256 hashes": header + "index " + "a" * 64 + ".." + "b" * 64 + " 100644\n" + hunk,
             "after a typed file": added + header + hunk,
             "without a Git header": added + hunk,
             "a type outside the header": added + index + " 100644\n" + hunk,
@@ -170,17 +171,19 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(git_redirects_link(patch))
                 r.check_patch_paths(patch, self.root)
-                with mock.patch.object(r, "scan"):  # the scanner has nothing to add for each spelling
-                    with self.assertRaisesRegex(ValueError, "file type"):
-                        r.queue(self.spool, "worker-a", "build", BASE, patch)
-                    with self.assertRaisesRegex(ValueError, "file type"):
-                        r.receive(self.vault, self.key, "worker-a", r.packet("worker-a", "build", BASE, patch))
+                # A worker can extend a SHA-1 base to 64 digits, and Git still resolves it.
+                for base in (BASE, BASE + "0" * 24):
+                    with mock.patch.object(r, "scan"):  # the scanner has nothing to add for each spelling
+                        with self.assertRaisesRegex(ValueError, "file type"):
+                            r.queue(self.spool, "worker-a", "build", base, patch)
+                        with self.assertRaisesRegex(ValueError, "file type"):
+                            r.receive(self.vault, self.key, "worker-a", r.packet("worker-a", "build", base, patch))
         self.assertFalse(self.spool.exists() or self.vault.exists())
         # A stated regular file type makes Git refuse to touch the link.
         for patch in (typed, typed.replace(index + " 100644", "old mode 100644\nnew mode 100755\n" + index)):
-            r.require_file_types(patch, BASE)
+            r.require_file_types(patch)
             self.assertFalse(git_redirects_link(patch))
-        r.require_file_types(added + other + typed, BASE)
+        r.require_file_types(added + other + typed)
 
     def test_accepts_the_types_that_git_diff_writes(self):
         def git(*args):
@@ -209,11 +212,16 @@ class RecoveryTests(unittest.TestCase):
             git("update-index", "--chmod=+x", "script")
             base = git("rev-parse", "HEAD").strip()
             self.assertEqual(len(base), length)
-            for options in ([], ["--full-index"], ["-U0"], ["--no-renames"]):
+            for options in ([], ["--abbrev=40"], ["--full-index"], ["-U0"], ["--no-renames"]):
                 with self.subTest(algorithm=algorithm, options=options):
                     patch = git("diff", "--cached", *options, base)
                     self.assertIn("old mode 100644", patch)
-                    r.require_file_types(patch, base)
+                    if algorithm == "sha256" and options == ["--full-index"]:
+                        # Git ignores these types in a SHA-1 repository, and the receiver cannot tell.
+                        with self.assertRaises(r.MissingFileType):
+                            r.require_file_types(patch)
+                    else:
+                        r.require_file_types(patch)
 
     def test_text_that_mentions_a_binary_patch_is_still_text(self):
         mention = PATCH.replace("+restored", "+GIT binary patch")
@@ -585,34 +593,40 @@ class RunbookTests(unittest.TestCase):
         def git(*args, cwd):
             return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
 
-        source, clean, patch = self.root / "source", self.root / "clean", self.root / "patch"
-        folder = source / "folder"
-        folder.mkdir(parents=True)
-        lines = [f"line {n}\n" for n in range(8)]
-        (folder / "tracked").write_bytes("".join(lines).encode())
-        git("init", "-q", cwd=source)
-        git("add", ".", cwd=source)
-        git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "base", cwd=source)
-        git("clone", "-q", str(source), str(clean), cwd=self.root)
-        base = git("rev-parse", "HEAD", cwd=source).strip()
-        lines[3] = "edited\n"
-        (folder / "tracked").write_bytes("".join(lines).encode())
-        (folder / "added").write_bytes(b"new\n")
-        git("add", "--intent-to-add", "folder/added", cwd=source)
+        for algorithm in ("sha1", "sha256"):
+            patch = self.root / "patch"
+            source, clean = self.root / algorithm, self.root / (algorithm + "-clean")
+            folder = source / "folder"
+            folder.mkdir(parents=True)
+            lines = [f"line {n}\n" for n in range(8)]
+            (folder / "tracked").write_bytes("".join(lines).encode())
+            git("init", "-q", "--object-format=" + algorithm, cwd=source)
+            git("add", ".", cwd=source)
+            git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "base", cwd=source)
+            git("clone", "-q", str(source), str(clean), cwd=self.root)
+            base = git("rev-parse", "HEAD", cwd=source).strip()
+            lines[3] = "edited\n"
+            (folder / "tracked").write_bytes("".join(lines).encode())
+            (folder / "added").write_bytes(b"new\n")
+            git("add", "--intent-to-add", "folder/added", cwd=source)
 
-        values = {"BASE": [base], "<base>": [base], "FILES": ["tracked", "added"],
-                  "<chosen-tracked-file>": ["tracked"], "<chosen-new-file>": ["added"]}
-        pattern = r"`git ((?:--literal-pathspecs )?diff [^`]*--output=[^`]*)`"
-        for name in ("operations.md", "first-deployment.md"):
-            [command] = self.documented(name, pattern)
-            args = [arg for word in command for arg in
-                    ([f"--output={patch}"] if word.startswith("--output=") else values.get(word, [word]))]
-            for setting in ("context = 0", "relative = true", "noprefix = true", "mnemonicPrefix = true", None):
-                settings.write_text(f"[diff]\n\t{setting}\n" if setting else "[color]\n\tdiff = always\n")
-                with self.subTest(document=name, setting=setting):
-                    git(*args, cwd=folder)
-                    r.check_patch_paths(patch.read_bytes().decode(), self.root)
-                    subprocess.run(["git", "apply", "--check", str(patch)], cwd=clean, env=env, check=True)
+            values = {"BASE": [base], "<base>": [base], "FILES": ["tracked", "added"],
+                      "<chosen-tracked-file>": ["tracked"], "<chosen-new-file>": ["added"]}
+            pattern = r"`git ((?:--literal-pathspecs )?diff [^`]*--output=[^`]*)`"
+            for name in ("operations.md", "first-deployment.md"):
+                [command] = self.documented(name, pattern)
+                args = [arg for word in command for arg in
+                        ([f"--output={patch}"] if word.startswith("--output=") else values.get(word, [word]))]
+                for setting in ("diff.context = 0", "diff.relative = true", "diff.noprefix = true",
+                                "diff.mnemonicPrefix = true", "color.diff = always", "core.abbrev = no"):
+                    section, value = setting.split(".")
+                    settings.write_text(f"[{section}]\n\t{value}\n")
+                    with self.subTest(algorithm=algorithm, document=name, setting=setting):
+                        git(*args, cwd=folder)
+                        text = patch.read_bytes().decode()
+                        r.check_patch_paths(text, self.root)
+                        r.require_file_types(text)
+                        subprocess.run(["git", "apply", "--check", str(patch)], cwd=clean, env=env, check=True)
 
     def test_python_commands_do_not_load_modules_from_the_current_directory(self):
         commands = self.documented("operations.md", r"python ((?:-I )?-c \"[^\"]*\"[A-Z_ ]*)")
