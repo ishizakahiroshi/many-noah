@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from many_noah.adapters import FixtureGateway, ISSUE_READ, Refused, iris_progress
+from many_noah.recovery import identifier
 
 
 class AdapterTests(unittest.TestCase):
@@ -62,6 +63,17 @@ class AdapterTests(unittest.TestCase):
             db.execute("DROP TABLE retired")
             db.execute("DROP TABLE clock_state")
         self.assertTrue(FixtureGateway(self.database, create=False).issue(self.worker, 7))
+
+    def test_accepts_every_worker_name_length_that_a_checkpoint_accepts(self):
+        longest = "w" * 48
+        self.assertEqual(identifier(longest), longest)
+        ticket = self.gateway.issue(longest, 7)
+        self.assertEqual(self.reopen().read(longest, ticket, self.request)["number"], 7)
+        self.gateway.issue(longest, 7)
+        self.assertEqual(self.gateway.revoke_worker(longest), 1)
+        for refuse in (identifier, lambda name: self.gateway.issue(name, 7), self.gateway.revoke_worker):
+            with self.assertRaises(ValueError):
+                refuse(longest + "w")
 
     def test_expiry_and_invalid_grants(self):
         ticket = self.gateway.issue(self.worker, 8, ttl=2)

@@ -159,6 +159,10 @@ def _inspect_bundle(compressed, directory, write):
                     checksum.update(chunk)
                     if output:
                         output.write(chunk)
+                if output:
+                    # Otherwise the published name can outlive the content in a power loss.
+                    output.flush()
+                    os.fsync(output.fileno())
             finally:
                 if output:
                     output.close()

@@ -58,3 +58,5 @@ The new receiver passed independent restart, wrong-key, queue-capacity, concurre
 ## Distribution inputs
 
 The Windows test environment used the locked cryptography 49.0.0, cffi 2.1.1 and pycparser 3.12. The installed wheel metadata declared Apache-2.0 OR BSD-3-Clause, MIT-0 and BSD-3-Clause respectively. The cryptography wheel included OpenSSL 4.0.1 and a software bill of materials for 39 Rust components. Review the exact wheel for each platform prior to redistribution. Git and gitleaks are operator-installed tools. The repository does not redistribute them or the vendor CLI. The project's own license is MIT.
+
+On 2026-12-25 the lock moved to cryptography 51.0.1 with the same cffi and pycparser. Every release from 44.0.0 to 49.0.0 has a published flaw in PKCS#7 decryption (CVE-2026-69247), which Noah does not call. The Windows wheel declares the same license, includes OpenSSL 4.1.1 and a software bill of materials for 40 Rust components. A vault and a receipt made with 49.0.0 were accepted by 51.0.1. The unit tests and the recovery drill passed on Windows with Python 3.11 and 3.14.

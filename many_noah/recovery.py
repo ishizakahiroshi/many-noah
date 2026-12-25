@@ -1,6 +1,7 @@
 """Bounded text checkpoints. Operators own the paths, worker identity and vault keys."""
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -28,6 +29,13 @@ MAX_PACKET = 7 * MAX_PATCH
 MAX_SPOOL = 8
 MAX_GENERATIONS = 64
 MAX_QUARANTINE = 8
+PLAIN_FILE_HEADER = re.compile(r"(?:(?:old|new|new file|deleted file) mode 100(?:644|755)"
+                               r"|index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?)\r?")
+# The lines that "git apply" reads as part of a header after "diff --git".
+GIT_HEADER = ("old mode ", "new mode ", "deleted file mode ", "new file mode ", "copy from ", "copy to ",
+              "rename old ", "rename new ", "rename from ", "rename to ", "similarity index ",
+              "dissimilarity index ", "index ", "--- ", "+++ ")
+HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 
 
 class CapacityReached(ValueError):
@@ -36,6 +44,10 @@ class CapacityReached(ValueError):
 
 class ScannerRejected(ValueError):
     """The trusted scanner matched the text. Keep the input for operator review."""
+
+
+class MissingFileType(ValueError):
+    """Git would apply a content change to a symbolic link as readily as to a file."""
 
 
 def identifier(value):
@@ -73,7 +85,7 @@ def packet(worker, task, base, patch, checks=None):
         raise ValueError("invalid Git base")
     if not isinstance(patch, str) or len(patch.encode("utf-8")) > MAX_PATCH:
         raise ValueError("invalid patch size")
-    if not patch.startswith("diff --git ") or "\0" in patch or "GIT binary patch" in patch:
+    if not patch.startswith("diff --git ") or "\0" in patch or "\nGIT binary patch" in patch:
         raise ValueError("a text Git diff is required")
     body = {"v": 1, "worker": worker, "task": task, "base": base, "patch": patch}
     if checks is not None:
@@ -100,11 +112,26 @@ def unpack(raw, worker):
     return doc
 
 
+def trusted_tool(name):
+    # Windows looks in the current directory before PATH, and an operator may stand
+    # in a folder that a worker can write to. Only an absolute PATH entry counts.
+    found = shutil.which(name)
+    if not found or not os.path.isabs(found):
+        raise ValueError(f"receiver requires {name} on its trusted PATH")
+    return found
+
+
 def check_patch_paths(text, directory):
+    git = trusted_tool("git")
+    # The operator's Git settings and a repository around the temporary folder
+    # must not change the result (apply.whitespace=error refuses trailing spaces).
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(directory)))
     # numstat reports the destination. Reverse the patch to inspect the source
     # too (including renames). The receiver never applies these bytes.
     for reverse in ([], ["--reverse"]):
-        checked = subprocess.run(["git", "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(),
+        checked = subprocess.run([git, "apply", *reverse, "--numstat", "-z", "-"], input=text.encode(), env=env,
                                  cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         if checked.returncode or not checked.stdout.endswith(b"\0"):
             raise ValueError("malformed or empty Git diff")
@@ -119,16 +146,47 @@ def check_patch_paths(text, directory):
                         or windows_reserved(part)):
                     raise ValueError("expected a portable repository-relative file path")
     for line in text.split("\n"):
-        if line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index ")):
-            mode = line.rsplit(" ", 1)[-1]
-            if re.fullmatch(r"[0-7]{6}", mode) and mode not in {"100644", "100755"}:
-                raise ValueError("expected a regular file change")
+        # Git reads other spellings of a mode too, such as a leading zero or text
+        # after a space. Accept only what Git writes.
+        if (line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index "))
+                and not PLAIN_FILE_HEADER.fullmatch(line)):
+            raise ValueError("expected a regular file change")
+
+
+def require_file_types(text):
+    """Refuse a content change whose header does not say that it edits a regular file.
+
+    Git then takes the type from the checkout, so the change could redirect a link
+    without a sign in the patch. Call this on text that check_patch_paths accepted:
+    Git has verified the hunk lengths, and every stated type is a regular file.
+    """
+    # Git ignores an index line, and its mode, when a hash is longer than the repository's.
+    # The base does not tell which repository that is: the sender writes it, and Git
+    # resolves a SHA-1 name with 24 more digits. Accept only what SHA-1 Git reads too.
+    states_type = re.compile(r"(?:(?:old|new file|deleted file) mode|index [0-9a-f]{1,40}\.\.[0-9a-f]{1,40})"
+                             r" 100(?:644|755)\r?")
+    in_header = typed = False
+    old = new = 0  # lines left in the current hunk
+    for line in text.split("\n"):
+        if old > 0 or new > 0:
+            old -= line[:1] not in ("+", "\\")
+            new -= line[:1] not in ("-", "\\")
+        elif line.startswith("diff --git "):
+            in_header, typed = True, False
+        elif line.startswith("@@ -"):
+            counts = HUNK.match(line)
+            if not typed or not counts:
+                raise MissingFileType("a content change must state its file type")
+            in_header = False
+            old, new = (1 if n is None else int(n) for n in counts.groups())
+        elif in_header and line.startswith(GIT_HEADER):
+            typed = typed or states_type.fullmatch(line) is not None
+        elif in_header or not line.startswith("\\"):  # "\ No newline" may follow a hunk
+            in_header = typed = False
 
 
 def scan(text):
-    executable = shutil.which("gitleaks")
-    if not executable:
-        raise ValueError("receiver requires gitleaks on its trusted PATH")
+    executable = trusted_tool("gitleaks")
     # No repo-local scan configuration or allow annotations from the worker.
     with tempfile.TemporaryDirectory() as isolated:
         check_patch_paths(text, isolated)
@@ -144,6 +202,8 @@ def scan(text):
 
 
 def open_store(path, mode):
+    # Readers use "rw" as well: SQLite has to roll back the journal of a writer that
+    # crashed before anyone can read, and "ro" forbids that. "rw" creates no file.
     return sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=15)
 
 
@@ -151,6 +211,8 @@ def open_store(path, mode):
 def database(path, table, *, create=True):
     # These are trusted local files. Never open SQLite on an inbound network share.
     with closing(open_store(path, "rwc" if create else "rw")) as db:
+        # Overwrite deleted rows, or the plaintext of finished packets stays in the file.
+        db.execute("PRAGMA secure_delete=ON")
         db.execute("BEGIN IMMEDIATE")
         tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('view','table')")
                   if not name.startswith("sqlite_")}
@@ -187,6 +249,7 @@ def insert(db, table, worker, item, data, capacity):
 def queue(path, worker, task, base, patch, checks=None):
     raw = packet(worker, task, base, patch, checks)
     scan(patch)
+    require_file_types(patch)
     item = hash_bytes(raw)
     with database(path, "pending") as db:
         if db.execute("SELECT 1 FROM pending WHERE worker<>?", (worker,)).fetchone():
@@ -196,7 +259,7 @@ def queue(path, worker, task, base, patch, checks=None):
 
 
 def pending(path, worker, item):
-    with closing(open_store(path, "ro")) as db:
+    with closing(open_store(path, "rw")) as db:
         return lookup(db, "pending", worker, item)
 
 
@@ -212,7 +275,7 @@ def quarantined_ids(path, worker):
 def _list_ids(path, worker, table):
     if not path.is_file():
         raise ValueError("unknown local store")
-    with closing(open_store(path, "ro")) as db:
+    with closing(open_store(path, "rw")) as db:
         return [row[0] for row in db.execute(
             f"SELECT id FROM {table} WHERE worker=? ORDER BY rowid", (identifier(worker),))]
 
@@ -265,6 +328,7 @@ def decrypt(key, worker, item, sealed):
 def receive(vault, key, worker, raw):
     doc = unpack(raw, worker)
     scan(doc["patch"])
+    require_file_types(doc["patch"])
     return _seal(vault, key, worker, raw)
 
 
@@ -274,13 +338,23 @@ def import_generation(vault, key, worker, item, sealed):
     Only scanned checkpoints are ever sealed, and AES-GCM authenticates this one
     as such, so it is not scanned for secrets again: newer scanner rules or an
     unavailable scanner on the recovery machine must not block recovery. The Git
-    path and mode check still runs; it needs only Git. Review the restored patch
-    before applying it.
+    path and mode check still runs; it needs only Git. A patch without file types
+    was accepted by earlier receivers, so it gets a warning. Review the restored
+    patch before applying it.
     """
     raw = decrypt(key, worker, item, sealed)
+    doc = unpack(raw, worker)
     with tempfile.TemporaryDirectory() as isolated:
-        check_patch_paths(unpack(raw, worker)["patch"], isolated)
-    return _seal(vault, key, worker, raw)
+        check_patch_paths(doc["patch"], isolated)
+    _seal(vault, key, worker, raw)
+    try:
+        require_file_types(doc["patch"])
+    except MissingFileType:
+        # Without a logging setup this fixed sentence goes to standard error.
+        logging.getLogger(__name__).warning(
+            "warning: the patch changes a file without stating its type; "
+            "check that it does not redirect a symbolic link of the base before applying it")
+    return item
 
 
 def _seal(vault, key, worker, raw):
@@ -308,7 +382,7 @@ def _seal(vault, key, worker, raw):
 
 
 def generation(vault, worker, item):
-    with closing(open_store(vault, "ro")) as db:
+    with closing(open_store(vault, "rw")) as db:
         return lookup(db, "generations", worker, item)
 
 
@@ -326,7 +400,7 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
                 insert(db, "quarantine", worker, observed, raw, MAX_QUARANTINE)
         except CapacityReached:
             if observed == expected and vault.is_file():
-                with closing(open_store(vault, "ro")) as db:
+                with closing(open_store(vault, "rw")) as db:
                     stored = db.execute("SELECT data FROM generations WHERE worker=? AND id=?",
                                         (worker, expected)).fetchone()
                 if stored is not None:
@@ -337,7 +411,7 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
             raise ValueError("unexpected checkpoint digest; snapshot retained")
     row = None
     if quarantine.exists():
-        with closing(open_store(quarantine, "ro")) as db:
+        with closing(open_store(quarantine, "rw")) as db:
             row = db.execute("SELECT data FROM quarantine WHERE worker=? AND id=?", (worker, expected)).fetchone()
     if row is None:
         # Another successful receiver may have promoted and removed this row.
@@ -351,6 +425,14 @@ def ingest(vault, key, quarantine, worker, expected, source=None):
     with database(quarantine, "quarantine", create=False) as db:
         db.execute("DELETE FROM quarantine WHERE worker=? AND id=?", (worker, item))
     return item
+
+
+def discard_quarantined(path, worker, item):
+    """Remove one refused snapshot that the operator has reviewed."""
+    associated_data(worker, item)
+    with database(path, "quarantine", create=False) as db:
+        if not db.execute("DELETE FROM quarantine WHERE worker=? AND id=?", (worker, item)).rowcount:
+            raise ValueError("unknown checkpoint")
 
 
 def acknowledge(spool, vault, key, worker, item):
