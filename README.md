@@ -20,7 +20,7 @@ The rehearsal guide follows one operator's setup (Oracle Cloud, a Windows receiv
 
 ## Try it
 
-Use Python 3.11+, Git and gitleaks 8.19 or later. The gitleaks package in Ubuntu 24.04 is 8.16, which has no `stdin` command, so every scan fails with it; use a [release binary](https://github.com/gitleaks/gitleaks/releases) there. Install the pinned Python dependencies with `uv sync --locked` and activate that environment, or prefix the commands below with `uv run --locked`.
+Use Python 3.11+, Git and gitleaks 8.19 or later. The gitleaks package in Ubuntu 24.04 is 8.16, which has no `stdin` command, so every scan fails with it; use a [release binary](https://github.com/gitleaks/gitleaks/releases) there. Install the pinned Python dependencies with `uv sync --locked` and activate that environment, or prefix the commands below with `uv run --locked`. Type them in the clone. `python -m` and `uv run` both load code from the current folder, so never use them in a folder that a worker can write to; the [operations guide](docs/operations.md#operator-commands) names the safe form.
 
 ```sh
 python -m many_noah --help
