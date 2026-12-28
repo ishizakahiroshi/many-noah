@@ -14,6 +14,7 @@ from pathlib import Path
 
 MODULES = ("codex", "claude", "devin")
 ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
+MAX_CONFIG = 16384
 _BUNDLES = ".noah-bundles"
 _MAX_ARCHIVE = 160 << 20
 _MAX_CONTENT = 384 << 20
@@ -22,6 +23,19 @@ _MAX_RELEASES = 4
 _WINDOWS_RESERVED = {"CON", "NUL", "AUX", "PRN"} | {
     f"{kind}{i}" for kind in ("COM", "LPT") for i in range(1, 10)
 }
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def decode_config(data):
+    if len(data) > MAX_CONFIG:
+        raise ValueError("input exceeds limit")
+    return json.loads(data, object_pairs_hook=unique_fields)
 
 
 def parse_config(config):
@@ -351,7 +365,7 @@ def reconcile(config, cache, dest, *, apply=False):
         if _link(path) or (path.exists() and (not path.is_dir() or (os.name != "nt" and path.stat().st_mode & 0o022))):
             raise ValueError("expected a dedicated administrator-controlled directory")
     if apply:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     with _worker_lock(dest) if apply else nullcontext():
         _command_directory(dest, apply)
         return _reconcile(modules, cache, dest, apply)
@@ -375,7 +389,8 @@ def cloud_init(config):
 
 if __name__ == "__main__":
     base = Path("/opt/many-noah")
-    config = json.loads((base / "worker.json").read_text())
+    with (base / "worker.json").open("rb") as stream:
+        config = decode_config(stream.read(MAX_CONFIG + 1))
     parse_config(config)
     if platform.freedesktop_os_release().get("VERSION_ID") != "24.04" or platform.freedesktop_os_release().get("ID") != "ubuntu":
         raise SystemExit("supported worker image: Ubuntu 24.04")

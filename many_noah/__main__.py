@@ -8,6 +8,7 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from . import recovery as r
 from . import worker as w
 from .adapters import FixtureGateway
+from .worker import unique_fields
 
 # The failure message stays one fixed sentence so that no worker-supplied value
 # reaches logs. The exit status carries the reason. argparse uses 2.
@@ -49,13 +50,6 @@ def failure_status(command, error):
     return FAILED
 
 
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return fields
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="many-noah")
     commands = parser.add_subparsers(dest="cmd", required=True)
@@ -91,7 +85,7 @@ def main(argv=None):
     a = parser.parse_args(argv)
     try:
         if a.cmd in {"render", "doctor"}:
-            config = json.loads(r.bounded_read(a.config, 16384), object_pairs_hook=unique_fields)
+            config = w.decode_config(r.bounded_read(a.config, w.MAX_CONFIG))
             if a.cmd == "render":
                 print(w.cloud_init(config), end="")
             else:

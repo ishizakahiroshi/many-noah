@@ -49,6 +49,18 @@ class WorkerBundleTests(unittest.TestCase):
                 out.addfile(item, io.BytesIO(body))
         return {"devin": {**self.binary(archive.getvalue()), "format": "tar.gz"}}
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_preview_after_creating_a_new_parent(self):
+        self.dest = self.root / "replacement" / "bin"
+        preview = self.apply({}, False)
+        self.assertFalse(self.dest.parent.exists())
+        previous = os.umask(0o002)
+        try:
+            self.assertEqual(self.apply({}), preview)
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.apply({}, False), preview)
+
     def test_preview_apply_assets_rollback_and_remove(self):
         initial, update = self.bundle(), self.bundle(b"updated")
         self.assertEqual(self.apply(initial, False)["devin"], "install")

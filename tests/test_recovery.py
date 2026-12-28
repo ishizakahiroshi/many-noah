@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import sqlite3
 import subprocess
@@ -429,6 +430,36 @@ class CommandTests(unittest.TestCase):
     def receive(self, raw, key=None):
         item, path = self.staged(raw)
         return self.cli("receive", self.vault, key or self.key, "worker-a", item, path)
+
+    def test_worker_reads_the_same_definition_as_doctor(self):
+        def run_worker(root):
+            out = io.StringIO()
+            with (mock.patch("pathlib.Path", return_value=root),
+                  mock.patch("platform.freedesktop_os_release", return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}),
+                  mock.patch("platform.machine", return_value="x86_64"), contextlib.redirect_stdout(out)):
+                runpy.run_path(w.__file__, run_name="__main__")
+            return out.getvalue()
+
+        valid = b'{"version":1,"arch":"amd64","modules":{}}'
+        for case, raw, accepted in (
+            ("duplicate", valid[:-1] + b',"modules":{}}', False),
+            ("oversize", valid.ljust(16385), False),
+            ("bom", (b"\xef\xbb\xbf" + valid).ljust(16384), True),
+        ):
+            with self.subTest(case=case):
+                root = self.root / case
+                root.mkdir(mode=0o755)
+                config = root / "worker.json"
+                config.write_bytes(raw)
+                preview = self.cli("doctor", config, root / "cache", root / "bin")
+                self.assertFalse((root / "bin").exists())
+                if accepted:
+                    self.assertEqual(preview, (0, run_worker(root), ""))
+                else:
+                    self.assertEqual(preview, (1, "", FAILED))
+                    with self.assertRaises(ValueError):
+                        run_worker(root)
+                    self.assertFalse((root / "bin").exists())
 
     def test_help_explains_the_commands_and_exit_statuses(self):
         out = io.StringIO()
